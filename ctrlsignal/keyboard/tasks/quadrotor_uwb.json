@@ -1,0 +1,19 @@
+{
+  "task": "quadrotor_uwb",
+  "stream_name": "BCI Quadrotor Control",
+  "stream_type": "BCIControlSignal",
+  "mappings": {
+    "q": {"signal": "takeoff", "action": "flight_takeoff", "value": 1.0, "continuous": false},
+    "e": {"signal": "land", "action": "flight_land", "value": 1.0, "continuous": false},
+    "r": {"signal": "reset", "action": "system_reset", "value": 1.0, "continuous": false},
+    "Up": {"signal": "ascend", "action": "vertical_velocity", "value": 0.5},
+    "Down": {"signal": "descend", "action": "vertical_velocity", "value": -0.5},
+    "Left": {"signal": "yaw_left", "action": "yaw_rate", "value": -0.8},
+    "Right": {"signal": "yaw_right", "action": "yaw_rate", "value": 0.8},
+    "w": {"signal": "forward", "action": "body_velocity_x", "value": 0.5},
+    "a": {"signal": "left", "action": "body_velocity_y", "value": -0.5},
+    "s": {"signal": "backward", "action": "body_velocity_x", "value": -0.5},
+    "d": {"signal": "right", "action": "body_velocity_y", "value": 0.5}
+  },
+  "lifecycle": {"takeoff_height": 0.6}
+}
