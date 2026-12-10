@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QStyleOptionViewItem,
     QAbstractItemView,
     QLabel,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -46,6 +47,7 @@ from .bridge import (
 )
 from .monitor import LSLValueMonitor, StreamSpec
 from .layout import layout_iteration
+from .presets import PRESETS_DIR, list_presets, load_preset, resolve_preset
 from .qt_mapping import MappingDialog
 from .sources import load_output_protocol, resolve_output_protocol_path
 
@@ -750,13 +752,21 @@ class BridgeGUI(Window):
         self.start.setStyleSheet("background:#167d8d;color:white;padding:7px 20px;")
         footer.addWidget(self.start)
         self.start.clicked.connect(self.start_stop)
-        self.editables.append(self.button(footer, "导入配置", "Import", self.load))
+        self.preset_button = QPushButton()
+        self.preset_menu = QMenu(self)
+        self.preset_button.setMenu(self.preset_menu)
+        footer.addWidget(self.preset_button)
+        self.bindings.append((self.preset_button.setText, ("预设配置", "Presets")))
+        self.editables.append(self.preset_button)
+        self.editables.append(
+            self.button(footer, "导入配置", "Import", lambda _checked=False: self.load())
+        )
         self.button(footer, "保存配置", "Save", self.save)
         self.button(footer, "关闭", "Close", self.close)
         for i in range(1, footer.count()):
             widget = footer.itemAt(i).widget()
             widget.setMinimumHeight(38)
-            widget.setMinimumWidth((146, 128, 128, 88)[i-1])
+            widget.setMinimumWidth((146, 128, 128, 128, 88)[i-1])
         self.report.connect(self.log.appendPlainText)
         self.connection.connect(self.show_connection)
         self.samples.connect(self.receive)
@@ -831,9 +841,23 @@ class BridgeGUI(Window):
             for setter, labels in self.bindings:
                 if labels[0].startswith('EMG / LSL'): setter(('分类概率 / 权重 → 状态机 → 五路机械臂','Classification → State machine → Five-key arm')[self.en])
                 elif labels[0]=='输出 LSL 实际活动': setter(('五路指令 · 已发送','Five-key commands sent')[self.en])
-        self.heading.setText(
-            (("分类信号到机械臂桥接", "Classification to Arm Bridge") if self.tls_mode else ("肌电信号到飞控信号桥接", "EMG to Flight-Control Signal Bridge"))[self.en]
-        )
+        elif self.config.task == "pneumatic_glove":
+            for setter, labels in self.bindings:
+                if labels[0].startswith("EMG / LSL"):
+                    setter(
+                        (
+                            "EMG / LSL -> 固定 alpha EMA -> 状态机 -> 气动手套",
+                            "EMG / LSL -> Fixed-alpha EMA -> StateMachine -> Pneumatic Glove",
+                        )[self.en]
+                    )
+        if self.tls_mode:
+            heading = ("分类信号到机械臂桥接", "Classification to Arm Bridge")
+        elif self.config.task == "pneumatic_glove":
+            heading = ("肌电信号到气动手套桥接", "EMG to Pneumatic Glove Bridge")
+        else:
+            heading = ("肌电信号到飞控信号桥接", "EMG to Flight-Control Signal Bridge")
+        self.heading.setText(heading[self.en])
+        self.rebuild_preset_menu()
         self.setWindowTitle(f"{self.heading.text()} · {self.version_label.text()}")
         self.lang.setText("中文" if self.en else "EN")
         self.certificates.setText(('TLS 证书', 'TLS certificates')[self.en])
@@ -1127,24 +1151,76 @@ class BridgeGUI(Window):
                     row.action, row.value = catalog[row.signal]
             self.refresh()
 
-    def load(self):
-        path = QFileDialog.getOpenFileName(self, ("导入配置", "Import configuration")[self.en], filter="JSON (*.json)")[0]
+    def rebuild_preset_menu(self):
+        self.preset_menu.clear()
+        for spec in list_presets():
+            action = self.preset_menu.addAction(spec.label(en=self.en))
+            action.triggered.connect(lambda _checked=False, k=spec.key: self.load_preset(k))
+        self.preset_menu.addSeparator()
+        import_action = self.preset_menu.addAction(
+            ("从文件导入配置…", "Import config from file…")[self.en]
+        )
+        import_action.triggered.connect(lambda _checked=False: self.load())
+
+    def apply_config(self, config, *, label=""):
+        config.validate()
+        new_tls_mode = config.task == "arm_five"
+        if new_tls_mode:
+            catalog = {k.lower(): (k, 1.0) for k in "WASDR"}
+        else:
+            try:
+                _, _, catalog = load_output_protocol(config.output_protocol_path)
+            except (ValueError, OSError, TypeError):
+                catalog = {x.signal: (x.action, x.value) for x in config.outputs}
+        if new_tls_mode != self.tls_mode:
+            if new_tls_mode:
+                self.input_monitor.close()
+                self.monitor.close()
+            else:
+                self.input_monitor.start()
+                self.monitor.start()
+            self.tls_mode = new_tls_mode
+            self.tls_options = None
+            self.last_sent = {}
+            self.connection_status = ("stopped", "")
+        self.config, self.protocol_catalog = config, catalog
+        self.latest = {}
+        for hist in self.history:
+            hist.clear()
+        self.clear_keys()
+        self.mixer = KeyboardProbabilityMixer(
+            float(config.smoother_config.get("keyboard_transition_s", 0.20))
+        )
+        self.refresh()
+        if label:
+            self.log.appendPlainText(("已导入配置：", "Imported config: ")[self.en] + label)
+
+    def load_preset(self, name):
+        if self.worker:
+            return
+        try:
+            spec = resolve_preset(name)
+            config = load_preset(spec.key)
+            self.apply_config(config, label=spec.label(en=self.en))
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            QMessageBox.warning(self, ("配置", "Configuration")[self.en], str(exc))
+
+    def load(self, path=None):
+        if self.worker:
+            return
+        if not path:
+            path = QFileDialog.getOpenFileName(
+                self,
+                ("导入配置", "Import configuration")[self.en],
+                str(PRESETS_DIR),
+                "JSON (*.json)",
+            )[0]
         if path:
             try:
                 config = BridgeConfig.load(path)
-                if self.tls_mode != (config.task == 'arm_five'):
-                    raise ValueError(('配置与当前传输模式不一致', 'Configuration transport does not match this window')[self.en])
-                if self.tls_mode:
-                    catalog = {k.lower(): (k, 1.0) for k in 'WASDR'}
-                else:
-                    _, _, catalog = load_output_protocol(config.output_protocol_path)
-                self.config, self.protocol_catalog = config, catalog
-                self.clear_keys()
-                self.mixer = KeyboardProbabilityMixer(float(config.smoother_config.get('keyboard_transition_s', .20)))
-                self.refresh()
-                self.log.appendPlainText(('已导入配置：', 'Imported config: ')[self.en] + path)
+                self.apply_config(config, label=str(path))
             except (OSError, ValueError, TypeError, KeyError) as exc:
-                QMessageBox.warning(self, "配置", str(exc))
+                QMessageBox.warning(self, ("配置", "Configuration")[self.en], str(exc))
 
     def save(self):
         path = QFileDialog.getSaveFileName(self, ("保存配置", "Save configuration")[self.en], filter="JSON (*.json)")[0]

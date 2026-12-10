@@ -906,10 +906,18 @@ def run(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    from .presets import load_preset, preset_choices
+
     parser = argparse.ArgumentParser(
         description="EMG classification to BCIControlSignal state-machine bridge"
     )
-    parser.add_argument("--config", type=Path)
+    source_group = parser.add_mutually_exclusive_group()
+    source_group.add_argument("--config", type=Path, help="Load an existing JSON configuration file")
+    source_group.add_argument(
+        "--preset",
+        choices=preset_choices(),
+        help="Load a built-in mapping preset (arm_6class, drone_4class, glove_9class)",
+    )
     parser.add_argument('--legacy-lsl',action='store_true',help='Use the original LSL flight-control bridge')
     parser.add_argument("--gui", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument(
@@ -919,17 +927,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="startup GUI language: ch (Chinese) or en (English)",
     )
     args = parser.parse_args(argv)
-    if not args.legacy_lsl and not args.gui:
-        parser.error('Use sm-bridge-tls with explicit TLS endpoints, or --legacy-lsl for LSL.')
-    if not args.legacy_lsl:
+    if args.config:
+        config = BridgeConfig.load(args.config)
+    elif args.preset:
+        config = load_preset(args.preset)
+    elif args.legacy_lsl:
+        config = default_config()
+    else:
         from .tls_runtime import default_tls_config
-    config = BridgeConfig.load(args.config) if args.config else (default_config() if args.legacy_lsl else default_tls_config())
-    if not args.legacy_lsl and config.task!='arm_five': parser.error('Legacy configuration requires --legacy-lsl')
-    if args.gui:
-        from .qt_gui import show
 
-        return show(config, args.lang)
-    return run(config)
+        config = default_tls_config()
+    if not args.gui:
+        if config.task == "arm_five":
+            parser.error("Use sm-bridge-tls with explicit TLS endpoints for arm_five headless mode.")
+        if not args.legacy_lsl and not args.config and not args.preset:
+            parser.error("Use sm-bridge-tls with explicit TLS endpoints, or --legacy-lsl for LSL.")
+        return run(config)
+    from .qt_gui import show
+
+    return show(config, args.lang)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,52 @@
+{
+  "task": "pneumatic_glove",
+  "stream_name": "BCI Glove Control",
+  "stream_type": "BCIControlSignal",
+  "mappings": {
+    "1": {
+      "signal": "fist",
+      "action": "glove_command",
+      "value": 1.0
+    },
+    "2": {
+      "signal": "open",
+      "action": "glove_command",
+      "value": 1.0
+    },
+    "3": {
+      "signal": "thumb_bend",
+      "action": "glove_command",
+      "value": 1.0
+    },
+    "4": {
+      "signal": "index_bend",
+      "action": "glove_command",
+      "value": 1.0
+    },
+    "5": {
+      "signal": "middle_bend",
+      "action": "glove_command",
+      "value": 1.0
+    },
+    "6": {
+      "signal": "ring_bend",
+      "action": "glove_command",
+      "value": 1.0
+    },
+    "7": {
+      "signal": "little_bend",
+      "action": "glove_command",
+      "value": 1.0
+    },
+    "d": {
+      "signal": "deflate",
+      "action": "glove_command",
+      "value": 0.0
+    },
+    "space": {
+      "signal": "stop",
+      "action": "glove_command",
+      "value": 0.0
+    }
+  }
+}

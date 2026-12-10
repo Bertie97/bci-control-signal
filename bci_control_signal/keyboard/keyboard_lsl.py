@@ -509,6 +509,10 @@ def main() -> None:
             config["stream_name"], config["stream_type"], 1, 0, "string", controller_source_id
         )
         outlet = StreamOutlet(info)
+        if args.task == 'arm_reach':
+            args._simulation_outlet = StreamOutlet(StreamInfo(
+                config['stream_name'] + ' Simulation', 'BCIArmSimulationControl', 1, 0,
+                'string', controller_source_id + '-simulation'))
     if args.task == "arm_reach":
         from bci_control_signal.keyboard.qt_arm import run
 

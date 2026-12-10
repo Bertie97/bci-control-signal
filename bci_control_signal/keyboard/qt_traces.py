@@ -99,7 +99,7 @@ class Traces(QDialog):
             y=(i+1)*step
             plot.create_text(6,y-step/3,text=sig,anchor='w',fill='#104b53')
             plot.create_line(left,y,w-12,y,fill='#cce2e4')
-            points=[];prev=None
+            points=[left,y];prev=y
             for stamp,active in self.history:
                 if stamp<=now:
                     x=left+max(0,stamp-now+15)*(w-12-left)/15

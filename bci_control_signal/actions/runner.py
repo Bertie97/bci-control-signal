@@ -38,6 +38,7 @@ class ActionRunner:
         sample = self.telemetry.current_state()
         if "joint_poses" not in sample or "pose" not in sample:
             raise ValueError("需要新版桥接的完整位姿遥测")
+        self.authority_epoch = sample.get('authority_epoch')
         self.steps, self.index = copy.deepcopy(steps), 0
         self._next()
 
@@ -48,7 +49,7 @@ class ActionRunner:
     def start_oscillation(self):
         if self.active:
             raise ValueError("已有流程执行中；请先取消")
-        self.telemetry.current_state()
+        self.authority_epoch = self.telemetry.current_state().get('authority_epoch')
         self.steps = [{"kind": "joint_oscillation", "target": "end",
                        "mode": "harmonic", "timeout_s": 60}]
         self.index = 0
@@ -87,7 +88,10 @@ class ActionRunner:
             return
         now = self.clock()
         try:
-            self.telemetry.current_state()
+            sample = self.telemetry.current_state()
+            if sample.get('authority_epoch') != self.authority_epoch:
+                self.cancel('控制来源切换，已取消；不会自动恢复')
+                return
         except ValueError:
             self.cancel("状态失联，已取消；不会自动恢复")
             return

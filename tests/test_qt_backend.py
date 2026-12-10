@@ -140,6 +140,8 @@ def test_arm_library_draft_roundtrip(app, tmp_path):
     win.set_language("zh")
     assert win.tree.currentItem().text(1) == "末端"
     assert win.tree.currentItem().text(3) == "100, 0, 0, 0, 0, 0"
+    assert win.tree.currentItem().text(4) == '之后'
+    assert win.tree.currentItem().text(5) == '17°'
     win.move(-1)
     win.save_action()
     steps = catalog.load(path)["actions"][0]["steps"]

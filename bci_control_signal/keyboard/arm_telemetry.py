@@ -58,6 +58,8 @@ def telemetry_streams(streams, name):
 
 def decode_telemetry(raw, source, task):
     p = json.loads(raw)
+    if not isinstance(p, dict):
+        raise ValueError('invalid telemetry object')
     if p["control_source"] != source or p["task"] != task:
         raise ValueError("telemetry belongs to another controller")
     if not 0 <= time.time() - p["timestamp"] < 3:
@@ -93,6 +95,11 @@ def decode_telemetry(raw, source, task):
         ):
             raise ValueError("invalid fence status")
         for box in p["boxes"]:
+            if not isinstance(box, dict):
+                raise ValueError('invalid collision box')
+            if 'center_mm' in box and not (isinstance(box['center_mm'], list) and len(box['center_mm']) == 3
+                    and all(type(x) in (int, float) and math.isfinite(x) for x in box['center_mm'])):
+                raise ValueError('invalid collision center')
             vertices = box.get("vertices_mm")
             if (
                 not isinstance(vertices, list)
@@ -142,6 +149,8 @@ def decode_telemetry(raw, source, task):
         if type(p.get("active")) is not bool or not isinstance(p.get("codes"), list):
             raise ValueError("invalid alarm")
         return p
+    if p.get('event'):
+        raise ValueError('unknown telemetry event')
     for name, sizes in [("position", (3,)), ("joint_deg", (6, 7))]:
         values = p.get(name)
         if values is None and name == "joint_deg":
@@ -194,6 +203,10 @@ class TelemetrySource:
         self.error = "等待实测数据 / Waiting for measured data"
         self.updated = 0.0
         self._last_timestamp_by_source = {}
+        self.authority = None
+        self.simulation_target = None
+        self.authority_epoch = 0
+        self._control_sample = None
         self.closed = threading.Event()
         self.thread = threading.Thread(target=self._run, args=(name, source, task), daemon=True)
         self.thread.start()
@@ -208,12 +221,16 @@ class TelemetrySource:
 
     def current_state(self):
         with self.lock:
-            if not self.samples:
+            if self._control_sample is None:
                 raise ValueError(f"尚未收到实测状态：{self.error or '等待遥测'}；请检查桥接连接")
-            age = time.time() - self.samples[-1]["timestamp"]
-            if age > 0.5:
+            age = time.time() - self._control_sample["timestamp"]
+            if not 0 <= age <= 0.5:
                 raise ValueError(f"实测状态已过期（{age * 1000:.0f}ms > 500ms）；请检查遥测连接")
-            return dict(self.samples[-1])
+            return dict(self._control_sample, authority_epoch=self.authority_epoch)
+
+    def command_route(self):
+        with self.lock:
+            return self.authority_epoch, self.simulation_target
 
     def atomic_snapshot(self, request_id):
         with self.lock:
@@ -223,28 +240,53 @@ class TelemetrySource:
         with self.lock:
             return self.alarm
 
+    def _reset_authority(self, selected):
+        self.authority = selected
+        self.simulation_target = None
+        self.authority_epoch = getattr(self, 'authority_epoch', 0) + 1
+        self._control_sample = None
+        self.atomic_results = {}
+        self.recovery_status = self.fence_status = self.control_status = self.alarm = None
+
+    def select_streams(self, streams):
+        endpoints = {s.uid(): s.source_id() or '' for s in streams}
+        arms = [uid for uid, sid in endpoints.items() if sid.startswith('arm-telemetry-')]
+        sims = [uid for uid, sid in endpoints.items() if sid.startswith('sim-')]
+        selected = arms[0] if len(arms) == 1 else sims[0] if len(sims) == len(endpoints) == 1 else None
+        with self.lock:
+            if selected != self.authority:
+                self._reset_authority(selected)
+            self.simulation_target = endpoints[selected] if selected in sims else None
+            for uid in self._last_timestamp_by_source.keys() - endpoints.keys():
+                del self._last_timestamp_by_source[uid]
+
     def clear(self, error):
         with self.lock:
             self.samples.clear()
             self.gripper_samples.clear()
-            self.atomic_results = {}
-            self.recovery_status = None
-            self.fence_status = None
-            self.control_status = None
-            self.alarm = None
+            if getattr(self, 'authority', None) is not None:
+                self._reset_authority(None)
+            else:
+                self._control_sample = self.recovery_status = self.fence_status = self.control_status = self.alarm = None
+                self.atomic_results = {}
             self._last_timestamp_by_source = {}
             self.error = error
 
-    def accept(self, p):
+    def accept(self, p, uid=None):
         with self.lock:
+            selected = uid == getattr(self, 'authority', None)
+            if p.get('event') and p['event'] != 'gripper_record' and not selected:
+                return
             self.updated = time.monotonic()
             if p.get("event") == "recovery_status":
-                self.recovery_status = p
+                old = getattr(self, 'recovery_status', None)
+                if old is None or p['timestamp'] > old['timestamp']:
+                    self.recovery_status = p
                 return
             if p.get("event") == "fence_status":
                 old = getattr(self, "fence_status", None)
                 if old is None or p["timestamp"] > old["timestamp"]:
-                    self.fence_status = p
+                    self.fence_status = dict(p, authority_epoch=getattr(self, 'authority_epoch', None))
                 return
             if p.get("event") == "gripper_record":
                 if (
@@ -269,7 +311,7 @@ class TelemetrySource:
                 if self.alarm is None or p["timestamp"] > self.alarm["timestamp"]:
                     self.alarm = p
                 return
-            incoming = str(p.get("control_source", ""))
+            incoming = uid or str(p.get("control_source", ""))
             last_timestamp = getattr(self, "_last_timestamp_by_source", {}).get(incoming)
             if not hasattr(self, "_last_timestamp_by_source"):
                 self._last_timestamp_by_source = {}
@@ -277,6 +319,8 @@ class TelemetrySource:
                 return
             self._last_timestamp_by_source[incoming] = p["timestamp"]
             self.samples.append(p)
+            if selected:
+                self._control_sample = p
             self.updated = time.monotonic()
             self.error = ""
 
@@ -317,6 +361,9 @@ class TelemetrySource:
         try:
             while not self.closed.wait(0.025):
                 streams = telemetry_streams(resolver.results(), name)
+                self.select_streams(streams)
+                for uid in inlets.keys() - {s.uid() for s in streams}:
+                    inlets.pop(uid).close_stream()
                 if not streams:
                     for inlet in inlets.values():
                         inlet.close_stream()
@@ -333,25 +380,19 @@ class TelemetrySource:
                         if sample is None:
                             break
                         try:
-                            payload = json.loads(sample[0])
-                            control_source = payload.get("control_source", source)
-                            # Simulator poses can share the plot, not acknowledge hardware commands.
-                            if control_source != source and payload.get('event') in {
-                                'fence_status', 'recovery_status', 'controller_alarm', 'atomic_status', 'control_status'
-                            }:
+                            sid = stream.source_id() or ''
+                            sim = sid.startswith('sim-')
+                            p = decode_telemetry(sample[0], sid if sim else source, task)
+                            if p.get('source_kind') == 'simulation' and not sim:
                                 continue
-                            expected = (
-                                source
-                                if not str(control_source).lower().startswith("sim-")
-                                else control_source
-                            )
-                            self.accept(decode_telemetry(sample[0], expected, task))
+                            self.accept(dict(p, telemetry_uid=uid), uid)
                         except (ValueError, KeyError, TypeError, IndexError):
                             # Discovery is type-based; unrelated packets must not
                             # erase valid samples already collected from other sources.
                             continue
                 if time.monotonic() - self.updated > 3:
-                    self.clear("数据已过期 / Telemetry stale")
+                    with self.lock:
+                        self.error = "数据已过期 / Telemetry stale"
         except Exception as exc:
             self.clear(f"遥测中断 / Telemetry disconnected: {exc}")
         finally:
@@ -460,7 +501,7 @@ def draw_trace(canvas, samples, index, now, language="zh", *, rounded_rect=None)
     base_color = ["#008e85", "#2563eb", "#e87524"][index % 3]
     grouped = {}
     for s in samples:
-        source = str(s.get("control_source", "default"))
+        source = str(s.get('telemetry_uid', s.get("control_source", "default")))
         if index == 10:
             value = s.get("target")
         else:

@@ -12,6 +12,9 @@ enforces the fence. When `bci-control-drone` drives a real or simulated SDK
 endpoint, the drone bridge enforces its selected fence policy. For a physical
 arm, `bci-control-arm` computes and enforces its own workspace and clearance.
 
+See the [sim split and transport guide](docs/sim-port-8c1a465.md) for the
+current TCP/LSL control routes and the DataHub mTLS observer boundary.
+
 ## Development
 
 ```bash

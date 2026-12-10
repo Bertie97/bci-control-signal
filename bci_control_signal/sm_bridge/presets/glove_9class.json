@@ -1,0 +1,314 @@
+{
+  "input_stream_name": "emg_glove_gesture_probability",
+  "input_stream_type": "BCIClassificationResult",
+  "input_stream_property": "type",
+  "output_stream_name": "BCI Glove Control",
+  "output_stream_type": "BCIControlSignal",
+  "output_protocol_path": "bci_control_signal/keyboard/tasks/pneumatic_glove.json",
+  "task": "pneumatic_glove",
+  "alpha": 0.2,
+  "stale_after_s": 0.12,
+  "enter_threshold": 0.6,
+  "exit_threshold": 0.4,
+  "action_hold_s": 0.1,
+  "safe_between_actions_s": 0.1,
+  "input_rate_hz": 20.0,
+  "output_rate_hz": 20.0,
+  "log_level": "INFO",
+  "mappings": [
+    {
+      "name": "Idle",
+      "side": "left",
+      "signal": "idle",
+      "input_field": "class",
+      "input_value": "idle",
+      "output_signal": "idle",
+      "output_active": [],
+      "output_value": 0.0,
+      "output_template": {},
+      "keyboard_key": "Space",
+      "input_mode": "lsl",
+      "input_mode_before_disabled": "lsl",
+      "stream_name": "BCIClassificationResult",
+      "stream_type": "BCIClassificationResult",
+      "stream_property": "type",
+      "color": "#687580"
+    },
+    {
+      "name": "Open",
+      "side": "left",
+      "signal": "open",
+      "input_field": "class",
+      "input_value": "open_palm",
+      "output_signal": "open",
+      "output_active": ["open"],
+      "output_value": 1.0,
+      "output_template": {
+        "packet": "FF10009500204000010000000000000000000000010000000100010001000100010001000000000000000000000000FCE1FCE1FCE1FCE1FCE100000000000000000000000000019764"
+      },
+      "keyboard_key": "2",
+      "input_mode": "lsl",
+      "input_mode_before_disabled": "lsl",
+      "stream_name": "BCIClassificationResult",
+      "stream_type": "BCIClassificationResult",
+      "stream_property": "type",
+      "color": "#167d8d"
+    },
+    {
+      "name": "Fist",
+      "side": "left",
+      "signal": "fist",
+      "input_field": "class",
+      "input_value": "fist",
+      "output_signal": "fist",
+      "output_active": ["fist"],
+      "output_value": 1.0,
+      "output_template": {
+        "packet": "FF10009500204000010000000000000000000000010000000100010001000100010001000000000000000000000000070807080708070807080000000000000000000000000001FE97"
+      },
+      "keyboard_key": "1",
+      "input_mode": "lsl",
+      "input_mode_before_disabled": "lsl",
+      "stream_name": "BCIClassificationResult",
+      "stream_type": "BCIClassificationResult",
+      "stream_property": "type",
+      "color": "#d65c5c"
+    },
+    {
+      "name": "Thumb bend",
+      "side": "left",
+      "signal": "thumb_bend",
+      "input_field": "class",
+      "input_value": "thumb",
+      "output_signal": "thumb_bend",
+      "output_active": ["thumb_bend"],
+      "output_value": 1.0,
+      "output_template": {
+        "packet": "FF100095002040000100000000000000000000000100000001000100000000000000000000000000000000000000000708070807080708070800000000000000000000000000012F57"
+      },
+      "keyboard_key": "3",
+      "input_mode": "lsl",
+      "input_mode_before_disabled": "lsl",
+      "stream_name": "BCIClassificationResult",
+      "stream_type": "BCIClassificationResult",
+      "stream_property": "type",
+      "color": "#d19a24"
+    },
+    {
+      "name": "Index bend",
+      "side": "left",
+      "signal": "index_bend",
+      "input_field": "class",
+      "input_value": "index_pinch",
+      "output_signal": "index_bend",
+      "output_active": ["index_bend"],
+      "output_value": 1.0,
+      "output_template": {
+        "packet": "FF100095002040000100000000000000000000000100000001000100000000000000000000000000000000000000000708070807080708070800000000000000000000000000017C46"
+      },
+      "keyboard_key": "4",
+      "input_mode": "lsl",
+      "input_mode_before_disabled": "lsl",
+      "stream_name": "BCIClassificationResult",
+      "stream_type": "BCIClassificationResult",
+      "stream_property": "type",
+      "color": "#4776b4"
+    },
+    {
+      "name": "Middle bend",
+      "side": "left",
+      "signal": "middle_bend",
+      "input_field": "class",
+      "input_value": "middle_pinch",
+      "output_signal": "middle_bend",
+      "output_active": ["middle_bend"],
+      "output_value": 1.0,
+      "output_template": {
+        "packet": "FF10009500204000010000000000000000000000010000000100010000000000000000000000000000000000000000070807080708070807080000000000000000000000000001B9BA"
+      },
+      "keyboard_key": "5",
+      "input_mode": "lsl",
+      "input_mode_before_disabled": "lsl",
+      "stream_name": "BCIClassificationResult",
+      "stream_type": "BCIClassificationResult",
+      "stream_property": "type",
+      "color": "#9b6ab0"
+    },
+    {
+      "name": "Ring bend",
+      "side": "left",
+      "signal": "ring_bend",
+      "input_field": "class",
+      "input_value": "ring_pinch",
+      "output_signal": "ring_bend",
+      "output_active": ["ring_bend"],
+      "output_value": 1.0,
+      "output_template": {
+        "packet": "FF10009500204000010000000000000000000000010000000100010000000000000000000000000000000000000000070807080708070807080000000000000000000000000001B6AB"
+      },
+      "keyboard_key": "6",
+      "input_mode": "lsl",
+      "input_mode_before_disabled": "lsl",
+      "stream_name": "BCIClassificationResult",
+      "stream_type": "BCIClassificationResult",
+      "stream_property": "type",
+      "color": "#2e8b57"
+    },
+    {
+      "name": "Little bend",
+      "side": "left",
+      "signal": "little_bend",
+      "input_field": "class",
+      "input_value": "little_pinch",
+      "output_signal": "little_bend",
+      "output_active": ["little_bend"],
+      "output_value": 1.0,
+      "output_template": {
+        "packet": "FF10009500204000010000000000000000000000010000000100010000000000000000000000000000000000000000070807080708070807080000000000000000000000000001A297"
+      },
+      "keyboard_key": "7",
+      "input_mode": "lsl",
+      "input_mode_before_disabled": "lsl",
+      "stream_name": "BCIClassificationResult",
+      "stream_type": "BCIClassificationResult",
+      "stream_property": "type",
+      "color": "#c96f32"
+    },
+    {
+      "name": "Deflate",
+      "side": "left",
+      "signal": "deflate",
+      "input_field": "class",
+      "input_value": "deflate",
+      "output_signal": "deflate",
+      "output_active": [],
+      "output_value": 0.0,
+      "output_template": {
+        "packet": "FF0600B400039C33"
+      },
+      "keyboard_key": "d",
+      "input_mode": "lsl",
+      "input_mode_before_disabled": "lsl",
+      "stream_name": "BCIClassificationResult",
+      "stream_type": "BCIClassificationResult",
+      "stream_property": "type",
+      "color": "#7f8c8d"
+    }
+  ],
+  "outputs": [
+    {
+      "signal": "open",
+      "action": "glove_command",
+      "value": 1.0,
+      "active": ["open"],
+      "enabled": true,
+      "template": {
+        "packet": "FF10009500204000010000000000000000000000010000000100010001000100010001000000000000000000000000FCE1FCE1FCE1FCE1FCE100000000000000000000000000019764"
+      },
+      "color": "#167d8d"
+    },
+    {
+      "signal": "fist",
+      "action": "glove_command",
+      "value": 1.0,
+      "active": ["fist"],
+      "enabled": true,
+      "template": {
+        "packet": "FF10009500204000010000000000000000000000010000000100010001000100010001000000000000000000000000070807080708070807080000000000000000000000000001FE97"
+      },
+      "color": "#d65c5c"
+    },
+    {
+      "signal": "thumb_bend",
+      "action": "glove_command",
+      "value": 1.0,
+      "active": ["thumb_bend"],
+      "enabled": true,
+      "template": {
+        "packet": "FF100095002040000100000000000000000000000100000001000100000000000000000000000000000000000000000708070807080708070800000000000000000000000000012F57"
+      },
+      "color": "#d19a24"
+    },
+    {
+      "signal": "index_bend",
+      "action": "glove_command",
+      "value": 1.0,
+      "active": ["index_bend"],
+      "enabled": true,
+      "template": {
+        "packet": "FF100095002040000100000000000000000000000100000001000100000000000000000000000000000000000000000708070807080708070800000000000000000000000000017C46"
+      },
+      "color": "#4776b4"
+    },
+    {
+      "signal": "middle_bend",
+      "action": "glove_command",
+      "value": 1.0,
+      "active": ["middle_bend"],
+      "enabled": true,
+      "template": {
+        "packet": "FF10009500204000010000000000000000000000010000000100010000000000000000000000000000000000000000070807080708070807080000000000000000000000000001B9BA"
+      },
+      "color": "#9b6ab0"
+    },
+    {
+      "signal": "ring_bend",
+      "action": "glove_command",
+      "value": 1.0,
+      "active": ["ring_bend"],
+      "enabled": true,
+      "template": {
+        "packet": "FF10009500204000010000000000000000000000010000000100010000000000000000000000000000000000000000070807080708070807080000000000000000000000000001B6AB"
+      },
+      "color": "#2e8b57"
+    },
+    {
+      "signal": "little_bend",
+      "action": "glove_command",
+      "value": 1.0,
+      "active": ["little_bend"],
+      "enabled": true,
+      "template": {
+        "packet": "FF10009500204000010000000000000000000000010000000100010000000000000000000000000000000000000000070807080708070807080000000000000000000000000001A297"
+      },
+      "color": "#c96f32"
+    },
+    {
+      "signal": "deflate",
+      "action": "glove_command",
+      "value": 0.0,
+      "active": [],
+      "enabled": true,
+      "template": {
+        "packet": "FF0600B400039C33"
+      },
+      "color": "#7f8c8d"
+    }
+  ],
+  "smoother_type": "classification_ema_fixed",
+  "smoother_config": {
+    "fixed_alpha": 0.2,
+    "tau_s": 0.12,
+    "window_s": 0.2,
+    "max_hold_s": 0.06,
+    "stale_after_s": 0.12,
+    "fallback_class": "idle",
+    "keyboard_transition_s": 0.2
+  },
+  "policy_type": "classification_state_machine",
+  "policy_config": {
+    "safe_class": "idle",
+    "enter_threshold": 0.6,
+    "exit_threshold": 0.4,
+    "window_s": 0.1,
+    "required_ratio": 0.8,
+    "switch_threshold": 0.67,
+    "margin": 0.15,
+    "confirm_s": 0.08,
+    "min_dwell_s": 0.1,
+    "action_hold_s": 0.2,
+    "safe_between_actions_s": 0.1,
+    "transitions": [],
+    "transition_positions": {}
+  }
+}

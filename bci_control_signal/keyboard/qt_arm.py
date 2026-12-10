@@ -43,6 +43,25 @@ from .qt_traces import Traces
 from .state import SignalState
 
 
+GRIPPER = {'gripper_open', 'gripper_close', 'gripper_cycle'}
+
+
+def manual_key_policy(mode, key, mapping, active):
+    """Return (accept key, allow library binding, release previous motion)."""
+    active = set(active) - GRIPPER
+    if mapping.get(key, {}).get('signal') in GRIPPER:
+        return True, False, False
+    if mode in (1, 2):
+        if mode == 1 or key in mapping:
+            return key in mapping, mode == 2, bool(active and mapping.get(key, {}).get('signal') not in active)
+    wrist = {'j7_ccw', 'j7_cw'}
+    wrist_key = key in ('f', 'g') and key in mapping
+    release = (wrist_key and bool(set(active) - wrist)) or (
+        key in mapping and not wrist_key and bool(wrist.intersection(active))
+    )
+    return True, key not in ('r', 't', 'f', 'g'), release
+
+
 class Library(QDialog):
     def __init__(self, parent, start, runner, source, path=catalog.DEFAULT_PATH):
         super().__init__(parent)
@@ -104,7 +123,7 @@ class Library(QDialog):
         self.button(meta, "保存动作库", self.save_action).setProperty('role', 'primary')
         self.tree = QTreeWidget()
         self.tree.setRootIsDecorated(False)
-        self.tree.setHeaderLabels(["顺序", "对象", "操作", "目标 / 变化量"])
+        self.tree.setHeaderLabels(["顺序", "对象", "操作", "目标 / 变化量", "衔接", "腕部 °"])
         for i, width in enumerate((60, 120, 155)):
             self.tree.setColumnWidth(i, width)
         main.addWidget(self.tree, 1)
@@ -195,7 +214,7 @@ class Library(QDialog):
         self.path_label.setText(self.display(f'配置保存：{self.path}'))
         for setter, text in self.fixed_text:
             setter(self.display(text))
-        self.tree.setHeaderLabels([self.display(s) for s in ('顺序', '对象', '操作', '目标 / 变化量')])
+        self.tree.setHeaderLabels([self.display(s) for s in ('顺序', '对象', '操作', '目标 / 变化量', '衔接', '腕部 °')])
         for index, text in enumerate(('关节角度', '空间位姿')):
             self.kind.setItemText(index, self.display(text))
         pose = self.kind.currentIndex() == 1
@@ -208,6 +227,7 @@ class Library(QDialog):
             item = self.tree.topLevelItem(i)
             item.setText(1, self.display('末端') if step['target'] == 'end' else step['target'])
             item.setText(2, self.display(self.verbs[step['mode']]))
+            item.setText(4, self.display('同时' if step.get('execution') == 'with_previous' else '之后'))
         self.refresh_capture()
 
     verbs = {'absolute': '直线移动到', 'relative': '相对位移', 'set': '变更为', 'increase': '增加', 'decrease': '减少'}
@@ -280,8 +300,10 @@ class Library(QDialog):
                     raise ValueError("实测位姿无效")
                 values = [x * 1000 for x in p[:3]] + [math.degrees(x) for x in p[3:]]
                 if index is None:
-                    self.wrist.setValue(sample['joint_deg'][6])
-                    self.use_wrist.setChecked(True)
+                    joints = sample.get('joint_deg') or []
+                    self.use_wrist.setChecked(len(joints) == 7)
+                    if len(joints) == 7:
+                        self.wrist.setValue(joints[6])
         else:
             return
         for field, value in zip(self.values, values):
@@ -326,6 +348,8 @@ class Library(QDialog):
                     self.display(verb),
                     f"{s['value_deg']:g}°" if s['kind'] == 'joint_angle'
                     else ', '.join(f'{v:g}' for v in s['pose_mm_deg']),
+                    self.display('同时' if s.get('execution') == 'with_previous' else '之后'),
+                    f"{s['wrist_deg']:g}°" if s.get('wrist_deg') is not None else '',
                 ],
             )
         if selected >= 0:
@@ -496,6 +520,7 @@ def run(args, config, outlet):
     send_error = ''
     recovery_request = None
     recovery_deadline = 0.0
+    recovery_epoch = None
     prompted = None
     source = args._source_id
     telemetry = TelemetrySource(config["stream_name"], source, args.task)
@@ -572,7 +597,9 @@ def run(args, config, outlet):
     mode.setFocusPolicy(Qt.FocusPolicy.NoFocus)
     right.insertWidget(0,mode)
     joint_picker = RoundedComboBox()
-    joint_picker.addItems([f"J{i}" for i in range(1, 8)])
+    joint_picker.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    for name in [f"J{i}" for i in range(1, 8)] + ['夹爪']:
+        joint_picker.addItem(name, name)
     hidden_button = QPushButton()
     right.insertWidget(1, joint_picker)
     right.insertWidget(2, hidden_button)
@@ -628,7 +655,10 @@ def run(args, config, outlet):
     alarm_stamp = 0.0
     last_workspace = object()
     held = set()
+    blocked_mode_keys = set()
     last_chart = 0.0
+    motion_epoch = None
+    observed_epoch = telemetry.authority_epoch
 
     def send(packet):
         nonlocal sequence, send_error
@@ -637,14 +667,38 @@ def run(args, config, outlet):
         )
         sequence += 1
         packet['fence_revision'] = fence_rev
+        epoch, sim_target = telemetry.command_route()
+        name = packet['signal']
+        if name == 'atomic':
+            packet['active'] = list(state.active) if epoch == motion_epoch else []
+        if (name in GRIPPER or name in ('atomic', 'control_session')) and runner.active and (
+                runner.authority_epoch == epoch and packet.get('command') != 'cancel' and
+                not (name == 'control_session' and packet['phase'] == 'stop')):
+            packet['active'].append('atomic')
+        if sim_target and protocol != 'LSL' and name != 'control_session' and packet.get('phase') != 'stop' and packet.get('command') != 'cancel':
+            return
+        if epoch != motion_epoch and (packet.get('phase') == 'stop' or name == 'control_session'):
+            packet['active'] = [s for s in packet['active'] if s == 'atomic']
+        if name != 'control_session' and packet.get('phase') != 'stop' and packet.get('command') != 'cancel':
+            bound = (runner.authority_epoch if name == 'atomic' else recovery_epoch
+                     if name in ('ik_recovery', 'fence_return') else motion_epoch)
+            if epoch != bound:
+                return
+        destination = outlet
+        if protocol == 'LSL':
+            packet['simulation_target'] = sim_target
+            if sim_target:
+                destination = args._simulation_outlet
+            if packet['simulation_target'] and packet.get('signal') in {s['signal'] for s in state.mapping.values()}:
+                packet['simulation_active'] = list(packet['active'])
         try:
-            outlet.push_sample([json.dumps(packet, separators=(",", ":"))])
+            destination.push_sample([json.dumps(packet, separators=(",", ":"))])
         except OSError as exc:
             send_error = f'{protocol}: {exc}'
             return
         send_error = ''
         if 'active' in packet:
-            trace_window.sample(packet['active'],time())
+            trace_window.sample(state.active,time())
 
     def publish(event):
         send(
@@ -700,9 +754,15 @@ def run(args, config, outlet):
         return (ack.get('revision') == fence_rev and ack.get('enabled') and
                 0 <= time() - ack.get('timestamp', 0) < 1 and (allow_violation or not ack.get('violation')))
 
+    def stop_for_mode_change(reason):
+        blocked_mode_keys.update(reader.down() if reader else held)
+        if hidden_joint:
+            blocked_mode_keys.add(hidden_joint[1])
+        stop(reason)
+
     def change_mode(index):
         nonlocal orientation, hidden_mode
-        stop('控制模式切换')
+        stop_for_mode_change('控制模式切换')
         orientation = False
         hidden_mode = False
         state.mapping = (config['mappings'], TOOL_MAPPING, THIRD_POSITION_MAPPING)[index]
@@ -711,6 +771,8 @@ def run(args, config, outlet):
     def refresh_hints():
         index = mode.currentIndex()
         key_groups.setVisible(index == 0)
+        joint_picker.setVisible(hidden_mode)
+        joint_picker.setItemText(7, tr('夹爪', 'Gripper'))
         rows = ([], TOOL_HINTS, THIRD_HINTS)[index]
         hidden_button.setText(tr('隐藏关节点动：开' if hidden_mode else '隐藏关节点动：关', 'Hidden joint: On' if hidden_mode else 'Hidden joint: Off'))
         hints.setText('\n'.join(f'{key}  {tr(zh,en)}' for key,zh,en in rows) +
@@ -718,7 +780,7 @@ def run(args, config, outlet):
 
     def toggle_hidden():
         nonlocal hidden_mode
-        stop("hidden joint mode switch")
+        stop_for_mode_change("hidden joint mode switch")
         hidden_mode = not hidden_mode
         refresh_hints()
 
@@ -736,7 +798,7 @@ def run(args, config, outlet):
 
     def hidden_ready():
         # Joint-space jogs have no verified swept path through a configured fence.
-        return not (blocked or switching or recovery_request or recovery_candidate() or
+        return manual_ready() and not (blocked or switching or recovery_request or recovery_candidate() or
                     any(zone.get('enabled', True) for zone in scene['zones']))
 
     def hidden_repeat():
@@ -757,15 +819,26 @@ def run(args, config, outlet):
 
     mode.currentIndexChanged.connect(change_mode)
 
+    def release_manual(gripper=False, except_signal=None):
+        for key, spec in state.mapping.items():
+            signal = spec['signal']
+            if (signal in GRIPPER) == gripper and signal != except_signal:
+                event = state.key_up(key)
+                if event:
+                    publish(event)
+
     def start(action=None):
+        if protocol != 'LSL' and telemetry.command_route()[1]:
+            raise ValueError(tr('仿真控制需要 LSL','Simulation control requires LSL'))
         if recovery_request:
             raise ValueError(tr('恢复中','Recovery in progress'))
         if not fence_ready():
             raise ValueError(tr('等待有效围栏确认','Waiting for fence acknowledgement'))
         if switching or blocked or not speed.value() or runner.active:
             raise ValueError("控制通道、报警、速度或流程状态不允许启动")
-        for event in state.release_all():
-            publish(event)
+        if (telemetry.control_status or {}).get('status') == 'waiting':
+            raise ValueError(tr('接收端未就绪','Receiver not ready'))
+        release_manual()
         runner.start(action) if action else runner.start_oscillation()
 
     library = Library(window, start, runner, telemetry)
@@ -783,7 +856,7 @@ def run(args, config, outlet):
     def edit_fence():
         from ..fence.editor import FenceEditor
         stop('打开围栏编辑器')
-        FenceEditor(window, scene, apply_fence, telemetry, language).exec()
+        FenceEditor(window, scene, apply_fence, telemetry, language, workspace).exec()
 
     fence_button = QPushButton()
     window.header.addWidget(fence_button)
@@ -803,16 +876,18 @@ def run(args, config, outlet):
         return None
 
     def authorize():
-        nonlocal recovery_request, recovery_deadline, prompted
+        nonlocal recovery_request, recovery_deadline, recovery_epoch, prompted
         choice=recovery_candidate()
         if not choice or recovery_request: return
+        epoch = telemetry.authority_epoch
         prompted=choice
         stop('等待恢复授权')
         signal,stage,token,detail,_=choice
         message=tr('请确认现场安全。授权执行端以固定 10% 速度自动回栏？','Check the surroundings. Authorize automatic fence return at 10% speed?') if signal=='fence_return' else tr('授权以固定 10% 速度恢复 IK？','Authorize IK recovery at 10% speed?')
         if stage==2: message+='\n'+tr('第二阶段可能产生较大中途位移，请先隔离现场。','Stage 2 allows larger intermediate motion. Isolate the robot first.')
         if QMessageBox.question(window,'RM75',message+'\n'+detail,QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes: return
-        if recovery_candidate()!=choice: return
+        if recovery_candidate()!=choice or telemetry.authority_epoch != epoch: return
+        recovery_epoch = epoch
         recovery_request=(signal,stage,token); recovery_deadline=time()+1
         send(dict(signal=signal,action='recovery',phase='start',command='start',stage=stage,token=token,active=[],timestamp=time()))
 
@@ -878,8 +953,18 @@ def run(args, config, outlet):
 
     language.add_listener(translate)
 
+    def manual_ready():
+        if protocol != 'LSL' and telemetry.command_route()[1]:
+            return False
+        try:
+            telemetry.current_state()
+        except ValueError:
+            return False
+        control = telemetry.control_status or {}
+        return control.get('status') != 'waiting'
+
     def press(e):
-        nonlocal r_pressed, hidden_joint
+        nonlocal r_pressed, hidden_joint, motion_epoch
         k = e.keysym
         if k == "Escape":
             window.close()
@@ -890,11 +975,20 @@ def run(args, config, outlet):
         if recovery_request:
             stop("manual input cancels recovery")
             return
+        if e.keycode in blocked_mode_keys:
+            return
+        epoch = telemetry.authority_epoch
+        if (state.active or hidden_joint) and motion_epoch != epoch:
+            stop_for_mode_change('控制来源切换')
+            return
+        if not manual_ready():
+            return
+        motion_epoch = epoch
         if hidden_mode and k in ("Left", "Right"):
             if hidden_joint or not hidden_ready() or (reader and e.keycode not in reader.down()):
                 return
             stop('切换至关节点动')
-            hidden_joint = (k, e.keycode, joint_picker.currentText())
+            hidden_joint = (k, e.keycode, joint_picker.currentData())
             hidden_timer.start()
             hidden_repeat()
             return
@@ -904,11 +998,15 @@ def run(args, config, outlet):
             return
         if reader and e.keycode not in reader.down():
             return
-        action = next((a for a in library.data["actions"] if a.get("key") == k and k), None)
-        if k in ("r", "t") or (
-            k in state.mapping and any(x in ("gripper_open", "gripper_close") for x in state.active)
-        ):
-            stop("手动控制接管")
+        allowed, bindings, release_previous = manual_key_policy(mode.currentIndex(), k, state.mapping, state.active)
+        if not allowed:
+            return
+        action = next((a for a in library.data["actions"] if bindings and a.get("key") == k and k), None)
+        signal = state.mapping.get(k, {}).get('signal')
+        if release_previous:
+            release_manual()
+        if signal in GRIPPER:
+            release_manual(gripper=True, except_signal=signal)
         if action and k not in ("r", "t"):
             held.add(e.keycode)
             try:
@@ -918,7 +1016,8 @@ def run(args, config, outlet):
         elif state.normalize_key(k) in state.mapping:
             if mode.currentIndex() == 2 and k == 'r':
                 r_pressed = time()
-            runner.cancel("手动控制接管")
+            if signal not in GRIPPER:
+                runner.cancel("手动控制接管")
             held.add(e.keycode)
             if guard:
                 guard.press(k, e.keycode)
@@ -929,6 +1028,10 @@ def run(args, config, outlet):
 
     def release(e):
         nonlocal r_pressed, orientation
+        if e.keycode in blocked_mode_keys:
+            if not reader or e.keycode not in reader.down():
+                blocked_mode_keys.discard(e.keycode)
+            return
         if hidden_mode and e.keysym in ("Left", "Right"):
             if hidden_joint and e.keycode == hidden_joint[1]:
                 stop_hidden()
@@ -938,8 +1041,11 @@ def run(args, config, outlet):
                 return
             short = time() - r_pressed < 0.3
             r_pressed = None
-            if short and fence_ready() and not blocked and not switching:
-                stop('位置 / 姿态切换')
+            if short and motion_epoch == telemetry.authority_epoch and manual_ready() and fence_ready() and not blocked and not switching:
+                blocked_mode_keys.update(reader.down() if reader else held)
+                release_manual()
+                release_manual(gripper=True)
+                blocked_mode_keys.discard(e.keycode)
                 orientation = not orientation
                 state.mapping = THIRD_ORIENTATION_MAPPING if orientation else THIRD_POSITION_MAPPING
                 for event in (state.key_down('r'),):
@@ -957,12 +1063,19 @@ def run(args, config, outlet):
 
     def tick():
         nonlocal switching, blocked, alarm_stamp, last_alive, last_workspace, last_chart
-        nonlocal recovery_deadline, prompted
+        nonlocal recovery_deadline, prompted, observed_epoch
         now = time()
+        if observed_epoch != telemetry.authority_epoch:
+            observed_epoch = telemetry.authority_epoch
+            blocked, alarm_stamp, prompted = False, 0.0, None
+            if telemetry.command_route()[1]:
+                switching = False
+        if (state.active or hidden_joint) and (motion_epoch != telemetry.authority_epoch or not manual_ready()):
+            stop_for_mode_change('控制来源切换或状态不可用')
         rec=getattr(telemetry,'recovery_status',None) or {}
         if recovery_request:
             sig,stage,token=recovery_request
-            fresh=0<=now-rec.get('timestamp',0)<1 and rec.get('token')==token
+            fresh=recovery_epoch == telemetry.authority_epoch and 0<=now-rec.get('timestamp',0)<1 and rec.get('token')==token
             if fresh and rec.get('status') in ('planning','running') and fence_ready(True) and not blocked:
                 recovery_deadline=now+1
                 send(dict(signal=sig,action='recovery',phase='update',command='keepalive',stage=stage,token=token,active=[],timestamp=now))
@@ -1017,8 +1130,8 @@ def run(args, config, outlet):
         switch_state('running' if result and result['status']=='running' else 'pending' if runner.oscillating else 'off')
         workflow.setText(tr('动作流程：', 'Workflow: ') + library.display(runner.status))
         library.status.setText(library.display(runner.status))
-        if not runner.active:
-            for event in state.updates():
+        for event in state.updates():
+            if not runner.active or event.signal in GRIPPER:
                 publish(event)
         if now - last_chart >= 0.1:
             if trace_window.isVisible():

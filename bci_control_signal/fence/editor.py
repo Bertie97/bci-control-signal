@@ -8,8 +8,8 @@ from pathlib import Path
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from mpl_toolkits.mplot3d.art3d import Poly3DCollection
-from PySide6.QtCore import QTimer, Qt
+from mpl_toolkits.mplot3d.art3d import Line3DCollection, Poly3DCollection
+from PySide6.QtCore import QSignalBlocker, QTimer, Qt
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import QListWidget, QListWidgetItem, QFrame, QGridLayout, QSizePolicy, QToolButton
 from matplotlib.ticker import MaxNLocator
@@ -22,6 +22,36 @@ from .sketch_editor import SketchEditor
 from .sketch_geometry import box_to_extrusion
 
 
+def workspace_rings(frame):
+    if frame is None:
+        return []
+    section, _, occupied, _ = frame
+    angle = np.linspace(0, 2*np.pi, 49)
+    unit = np.column_stack((np.cos(angle), np.sin(angle)))
+    step = section['resolution'] * 1000
+    rings = []
+    for row in range(0, len(occupied), max(1, len(occupied)//14)):
+        height = section['z_origin'] * 1000 + row * step
+        for edge in np.flatnonzero(np.diff(np.r_[False, occupied[row], False])):
+            if edge:
+                rings.append(np.column_stack((edge * step * unit, np.full(len(unit), height))))
+    return rings
+
+
+def draft_classification(zone, boxes):
+    """Return the draft role and partial-overlap highlight; never authorize motion."""
+    if not boxes:
+        return None, False
+    vertices = np.asarray([b['vertices_mm'] for b in boxes]) / 1000
+    inside = zone.sdf(vertices.reshape(-1, 3)) <= 0
+    if inside.all():
+        return 'green', False
+    centers = np.asarray([b.get('center_mm', v.mean(axis=0)*1000) for b,v in zip(boxes,vertices)]) / 1000
+    if inside.any() or (zone.sdf(centers) <= 0).any():
+        return None, True
+    return 'red', False
+
+
 class ZoneSelector(QListWidget):
     def selection_set(self, key):
         for i in range(self.count()):
@@ -31,12 +61,13 @@ class ZoneSelector(QListWidget):
 
 
 class FenceEditor(QDialog, GraphicalEditing):
-    def __init__(self, parent, scene, apply, telemetry, language):
+    def __init__(self, parent, scene, apply, telemetry, language, workspace=None):
         super().__init__(parent)
         self.tr = language.translate
         self.scene = validate(scene)
         self.scene['zones'] = [box_to_extrusion(z) for z in self.scene['zones']]
         self.apply, self.telemetry = apply, telemetry
+        self.workspace = workspace
         self.drag = self.selected = None
         self.loading = True
         self.setWindowTitle(self.tr('三维围栏','3D fence'))
@@ -163,7 +194,7 @@ class FenceEditor(QDialog, GraphicalEditing):
     def commit(self):
         try:
             if self.sketch.pending(): raise ValueError(self.tr('请先确认草图','Confirm pending sketches first'))
-            self.apply(validate(dict(self.scene,enabled=False))); self.accept()
+            self.apply(validate(self.scene)); self.accept()
         except (ValueError,OSError) as exc: self.error(exc)
 
     def tool(self):
@@ -197,11 +228,28 @@ class FenceEditor(QDialog, GraphicalEditing):
         ax.clear(); ax.disable_mouse_rotation(); ax.view_init(*view); ax.set_box_aspect((1,1,1),zoom=.86); ax.set(xlim=limits[0],ylim=limits[1],zlim=limits[2],xlabel='X (mm)',ylabel='Y (mm)',zlabel='Z (mm)')
         for axis in (ax.xaxis,ax.yaxis,ax.zaxis): axis.set_major_locator(MaxNLocator(3)); axis.label.set_size(9)
         ax.tick_params(labelsize=8,pad=1)
-        for z in self.scene['zones']:
-            faces=[p*1000 for p in Zone(z).faces()]+cap_faces(z); color=('#20b78a' if z['color']=='green' else '#e45c64') if z.get('enabled',True) else ('#9bb6b5' if z['color']=='green' else '#c6a6a8')
-            ax.add_collection3d(Poly3DCollection(faces,facecolors=color,edgecolors=color,alpha=.22 if z['id']==self.selected else .10,linewidths=.45))
+        rings = workspace_rings(getattr(self.workspace, 'latest', None))
+        if rings:
+            ax.add_collection3d(Line3DCollection(rings, colors='#b5c2c6', linewidths=.5, alpha=.45))
         ack=getattr(self.telemetry,'fence_status',None) or {}; fresh=0<=time.time()-ack.get('timestamp',0)<1 and 0<=time.time()-(ack.get('sample_timestamp') or 0)<.5
-        if ack.get('boxes'): self.last_boxes=copy.deepcopy(ack['boxes'])
+        epoch = getattr(self.telemetry, 'authority_epoch', None)
+        if getattr(self, 'box_epoch', None) != epoch:
+            self.last_boxes = []
+        self.box_epoch = epoch
+        if ack.get('boxes') and ack.get('authority_epoch', epoch) == epoch:
+            self.last_boxes=copy.deepcopy(ack['boxes'])
+        for row,z in enumerate(self.scene['zones']):
+            zone=Zone(z)
+            role, partial = draft_classification(zone, getattr(self,'last_boxes', []))
+            if role and role != z['color']:
+                z['color'] = role
+                self.paint_item(self.list.item(row), z)
+                if z['id'] == self.selected:
+                    with QSignalBlocker(self.color):
+                        self.color.setCurrentIndex(int(role == 'red'))
+            faces=[p*1000 for p in zone.faces()]+cap_faces(z); color=('#20b78a' if z['color']=='green' else '#e45c64') if z.get('enabled',True) else ('#9bb6b5' if z['color']=='green' else '#c6a6a8')
+            partial = partial and z.get('enabled',True)
+            ax.add_collection3d(Poly3DCollection(faces,facecolors=color,edgecolors='#ff2020' if partial else color,alpha=.22 if z['id']==self.selected else .10,linewidths=2 if partial else .45))
         for box in getattr(self,'last_boxes',[]):
             v=np.array(box['vertices_mm']); ax.add_collection3d(Poly3DCollection([v[f] for f in [[0,1,3,2],[4,5,7,6],[0,1,5,4],[2,3,7,6],[0,2,6,4],[1,3,7,5]]],facecolors='#1976d2',edgecolors='#0d47a1',alpha=.55 if fresh else .25))
         self.plot_title.setText(self.tr('整臂碰撞包围体 · 基座坐标系','Whole-arm collision enclosures · Base frame') if fresh and ack.get('boxes') else self.tr('上次机械臂姿态 · 遥测已过期','Last arm pose · telemetry stale') if getattr(self,'last_boxes',[]) else self.tr('等待整臂实测模型','Waiting for measured robot model'))
