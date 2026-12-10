@@ -1,0 +1,98 @@
+syntax = "proto2";
+package bci.control;
+
+// Wire framing: one unsigned 32-bit big-endian length followed by this message.
+message data_message {
+  required uint64 timestamp = 1;  // Unix epoch milliseconds at the publisher
+  optional string send_to = 2 [default = "NODE_ROBOT_ARM"];
+  optional string type = 3 [default = "decoder"];
+  required Decoder decoder = 4;
+}
+
+message Decoder {
+  required string type = 1;  // Name of the populated payload branch
+  required string task = 2;
+  required string source_id = 3;
+  required uint64 sequence = 4;
+  required string phase = 5;
+  repeated string active = 6;
+  optional string action = 7;
+  optional double speed_percent = 8;
+  optional string fence_revision = 9;
+  oneof payload {
+    Motion motion = 10;
+    Session control_session = 11;
+    Gripper gripper = 12;
+    HiddenJoint joint_hidden_jog = 13;
+    Atomic atomic = 14;
+    Recovery ik_recovery = 15;
+    Recovery fence_return = 16;
+    DroneSession drone_session = 17;
+    DroneCommand drone_command = 18;
+  }
+}
+message Motion {
+  required string signal = 1;
+  optional double value = 2;
+}
+message DroneFence {
+  required double x_min = 1;
+  required double x_max = 2;
+  required double y_min = 3;
+  required double y_max = 4;
+  required double z_min = 5;
+  required double z_max = 6;
+  optional double limit_radius_m = 7;
+}
+message DroneSession {
+  optional DroneFence fence = 1;
+  repeated double initial_position = 2;
+  optional uint32 initialization_id = 3;
+}
+message DroneCommand {
+  required string signal = 1;
+  optional double value = 2;
+  optional DroneFence fence = 3;
+  optional string takeoff_key_id = 4;
+  // Preserve the exact JSON numeric types signed by the existing Ed25519 protocol.
+  optional string authorization_json = 5;
+}
+message Gripper {
+  required string signal = 1;
+  optional double value = 2;
+}
+message Session {
+  optional double safe_gap = 1;
+  optional string transport = 2;
+  optional string motion_mode = 3;
+  // Preserve the numeric representation used by the existing JSON revision hash.
+  optional string fence_scene_json = 4;
+}
+message HiddenJoint {
+  required string joint = 1;
+  required double value = 2;
+}
+message Atomic {
+  required uint32 protocol_version = 1;
+  required string command = 2;
+  required string request_id = 3;
+  optional Primitive primitive = 4;
+}
+message Primitive {
+  required string kind = 1;
+  optional string target = 2;
+  optional string mode = 3;
+  optional double value_deg = 4;
+  repeated double pose_mm_deg = 5;
+  optional double wrist_deg = 6;
+  optional double speed_mm_s = 7;
+  optional double angular_speed_deg_s = 8;
+  optional double timeout_s = 9;
+  repeated Primitive steps = 10;
+  optional string execution = 11;
+}
+message Recovery {
+  required string command = 1;
+  required int32 stage = 2;
+  required int64 token = 3;
+}

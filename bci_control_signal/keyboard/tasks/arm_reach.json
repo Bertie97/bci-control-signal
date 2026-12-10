@@ -1,0 +1,84 @@
+{
+  "task": "arm_reach",
+  "stream_name": "BCI Arm Control",
+  "stream_type": "BCIControlSignal",
+  "mappings": {
+    "q": {
+      "signal": "flange_pitch_up",
+      "action": "flange_pitch_rate",
+      "value": 0.5
+    },
+    "e": {
+      "signal": "flange_pitch_down",
+      "action": "flange_pitch_rate",
+      "value": -0.5
+    },
+    "r": {
+      "signal": "gripper_open",
+      "action": "gripper",
+      "value": -8000.0,
+      "continuous": true
+    },
+    "Up": {
+      "signal": "ascend",
+      "action": "vertical_velocity",
+      "value": 0.08
+    },
+    "Down": {
+      "signal": "descend",
+      "action": "vertical_velocity",
+      "value": -0.08
+    },
+    "Left": {
+      "signal": "yaw_left",
+      "action": "yaw_rate",
+      "value": 0.6
+    },
+    "Right": {
+      "signal": "yaw_right",
+      "action": "yaw_rate",
+      "value": -0.6
+    },
+    "w": {
+      "signal": "forward",
+      "action": "body_velocity_x",
+      "value": 0.08
+    },
+    "a": {
+      "signal": "left",
+      "action": "body_velocity_y",
+      "value": 0.08
+    },
+    "s": {
+      "signal": "backward",
+      "action": "body_velocity_x",
+      "value": -0.08
+    },
+    "d": {
+      "signal": "right",
+      "action": "body_velocity_y",
+      "value": -0.08
+    },
+    "t": {
+      "signal": "gripper_close",
+      "action": "gripper",
+      "value": 8000.0,
+      "continuous": true
+    },
+    "f": {
+      "signal": "j7_ccw",
+      "action": "joint_jog",
+      "value": 1,
+      "continuous": true
+    },
+    "g": {
+      "signal": "j7_cw",
+      "action": "joint_jog",
+      "value": -1,
+      "continuous": true
+    }
+  },
+  "lifecycle": {
+    "takeoff_height": 0.3
+  }
+}

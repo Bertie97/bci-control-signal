@@ -1,0 +1,35 @@
+{
+  "model": "CTAG2F90-D",
+  "source": "https://gitee.com/Ice_Panda/changingtek",
+  "commit": "dd27be09df77be843c15a1133b0e11130b31a7b2",
+  "sha256": {
+    "crt_ctag2f90d_gripper_visualization.urdf": "a166ce79cfd26463e24329a53b14874bbc059771d41f70cb62b4417424fb9373",
+    "base_link.STL": "dc86b6a32e9471c70a3d61c32647e94ef1757a49af21b81167c1723a8c95f9eb",
+    "Left_1_Link.STL": "3da3d82555c1f56b038481f5bc6c6d2b4379a27dc4717a63ba57a39b7a26b76e",
+    "Left_Support_Link.STL": "a4c3248cf9f2c925d18aa9bb2e3659ef0d6a703252b006a3d9f1bc8ec2e917fb",
+    "Left_2_Link.STL": "753902189a92f1f8c3b0027002439b4fd78df3da08ca697a65b5cf134415c692",
+    "Right_2_Link.STL": "20770c538e80122778df0a01a2e700f505622df612e1eee1d02bfe1bc93c55f8",
+    "Right_1_Link.STL": "32bdad2620e3c36b10c629874af985048c91300705b6f6c9000665406c9cfdae",
+    "Right_Support_Link.STL": "136475599e901768a0195df51634cb3f007d0d5a0c647855056aac31dc62a73b"
+  },
+  "joint_range_rad": [
+    -0.91,
+    0.0
+  ],
+  "mount_assumption": "URDF base coincides with arm flange; no adapter or camera",
+  "tool": {
+    "size_mm": [
+      151.9715491730562,
+      75.00200298023223,
+      223.13668611862937
+    ],
+    "pose_mm_deg": [
+      -2.7938261343285475e-05,
+      0.0,
+      111.56734305928114,
+      0,
+      0,
+      0
+    ]
+  }
+}
