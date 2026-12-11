@@ -8,6 +8,7 @@ import time
 
 from google.protobuf.json_format import ParseDict
 
+from ..mtls import PeripheralMTLSConfig, PeripheralMTLSGate
 from .data_message_pb2 import data_message
 
 
@@ -43,10 +44,22 @@ def payload_to_message(payload):
 
 
 class ProtobufPublisher:
-    def __init__(self, host, port, *, tls=False, ca_file=None):
+    def __init__(self, host, port, *, tls=False, ca_file=None, mtls_config: PeripheralMTLSConfig | None = None,
+                 mtls_gate: PeripheralMTLSGate | None = None):
         self.host, self.port = host, port
-        self.context = ssl.create_default_context(cafile=ca_file) if tls else None
+        self.gate = mtls_gate or (PeripheralMTLSGate(mtls_config) if mtls_config is not None else None)
+        if self.gate is not None:
+            self.host, self.port = self.gate.config.host, self.gate.config.port
+            self.context = None
+        else:
+            self.context = ssl.create_default_context(cafile=ca_file) if tls else None
         self.sock = None
+
+    def configure_mtls(self, config: PeripheralMTLSConfig):
+        self.close()
+        self.gate = PeripheralMTLSGate(config)
+        self.host, self.port = config.host, config.port
+        self.context = None
 
     def push_sample(self, sample):
         frame = payload_to_message(json.loads(sample[0])).SerializeToString()
@@ -54,10 +67,13 @@ class ProtobufPublisher:
             raise ValueError("control frame exceeds 1 MiB")
         try:
             if self.sock is None:
-                self.sock = socket.create_connection((self.host, self.port), timeout=0.25)
-                self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                if self.context:
-                    self.sock = self.context.wrap_socket(self.sock, server_hostname=self.host)
+                if self.gate is not None:
+                    self.sock = self.gate.connect(timeout=3.0, nodelay=True)
+                else:
+                    self.sock = socket.create_connection((self.host, self.port), timeout=0.25)
+                    self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    if self.context:
+                        self.sock = self.context.wrap_socket(self.sock, server_hostname=self.host)
             self.sock.sendall(struct.pack("!I", len(frame)) + frame)
         except OSError:
             self.close()

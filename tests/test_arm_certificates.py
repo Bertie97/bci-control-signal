@@ -45,3 +45,70 @@ def test_public_artifacts_and_rejection(tmp_path, monkeypatch):
         channel = ArmChannel(args); channel.close()
     finally:
         inlet.close_stream()
+
+
+def test_keyboard_protobuf_mtls_gate_end_to_end(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / 'bci-control-arm' / 'src'))
+    import json
+    from bci_control_arm import arm_pki
+    from bci_control_arm.protobuf_transport import ProtobufInputServer
+    from bci_control_signal.keyboard.protobuf_transport import ProtobufPublisher
+    from bci_control_signal.mtls import PeripheralMTLSConfig
+
+    state = tmp_path / 'issuer'
+    kb, other = tmp_path / 'kb', tmp_path / 'other'
+    for folder in (kb, other):
+        create_identity(folder, 'kb-01', b'secret')
+    public = tmp_path / 'public'
+    ctx, peer_cert = arm_pki.provision(kb / 'terminal.csr', public, state, cert_name='keyboard.crt', title='Keyboard TLS')
+    assert (public / 'keyboard.crt').is_file()
+
+    server = ProtobufInputServer('127.0.0.1', 0, ssl_context=ctx, peer_cert=peer_cert)
+    port = server.listener.getsockname()[1]
+    packet = json.dumps({
+        'task': 'arm_reach',
+        'source_id': 'kb-test',
+        'sequence': 1,
+        'phase': 'start',
+        'signal': 'forward',
+        'active': ['forward'],
+        'timestamp': 100.0,
+    })
+    try:
+        # Wrong private key must fail TLS context creation
+        with pytest.raises(ssl.SSLError):
+            ProtobufPublisher('127.0.0.1', port, mtls_config=PeripheralMTLSConfig(
+                host='127.0.0.1', port=port, ca_path=public / 'arm-ca.crt',
+                cert_path=public / 'keyboard.crt', key_path=other / 'terminal.key', password='secret'))
+
+        # Valid mTLS identity delivers frame to ProtobufInputServer
+        pub = ProtobufPublisher('127.0.0.1', port, mtls_config=PeripheralMTLSConfig(
+            host='127.0.0.1', port=port, ca_path=public / 'arm-ca.crt',
+            cert_path=public / 'keyboard.crt', key_path=kb / 'terminal.key', password='secret'))
+        try:
+            import threading
+            err = []
+            def send():
+                try:
+                    pub.push_sample([packet])
+                except BaseException as exc:
+                    err.append(exc)
+            t = threading.Thread(target=send)
+            t.start()
+            sample = None
+            for _ in range(200):
+                s, _ = server.pull_sample()
+                if s is not None:
+                    sample = s
+                    break
+                import time
+                time.sleep(0.005)
+            t.join(timeout=3.0)
+            assert not err, err
+            assert sample is not None
+            decoded = json.loads(sample[0])
+            assert decoded['signal'] == 'forward' and decoded['source_id'] == 'kb-test'
+        finally:
+            pub.close()
+    finally:
+        server.close_stream()

@@ -808,15 +808,10 @@ class BridgeGUI(Window):
         return b
 
     def open_certificates(self):
-        if self.tls_mode:
-            from .qt_tls import configure
-            options=configure(self,self.tls_options,self.en)
-            if options: self.tls_options=options
-            return
-        from .qt_certificates import CertificateDialog
-        dialog = CertificateDialog(self, self.en)
-        dialog.exec()
-        dialog.deleteLater()
+        from .qt_tls import configure
+        options = configure(self, self.tls_options, self.en, include_upstream=self.tls_mode)
+        if options:
+            self.tls_options = options
 
     def toggle(self):
         self.en = not self.en

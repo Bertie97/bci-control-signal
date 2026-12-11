@@ -428,7 +428,7 @@ def main() -> None:
     parser.add_argument("--task", default="quadrotor_hover")
     parser.add_argument(
         "--communication", "--control-transport", dest="communication",
-        choices=("lsl", "tcp", "tls"), default="lsl",
+        choices=("lsl", "tcp", "tls", "mtls"), default="lsl",
         help="control publisher (default: lsl)",
     )
     parser.add_argument("--protocol-host", default="127.0.0.1")
@@ -436,6 +436,9 @@ def main() -> None:
     parser.add_argument("--protocol-server-name", default=None)
     parser.add_argument("--protocol-certs", type=Path, default=None)
     parser.add_argument("--protocol-device-name", default="arm-01")
+    parser.add_argument("--arm-ca", type=Path, default=None, help="Trusted peripheral CA certificate (mTLS)")
+    parser.add_argument("--arm-cert", type=Path, default=None, help="Client certificate or QR image (mTLS)")
+    parser.add_argument("--arm-key", type=Path, default=None, help="Client private key (mTLS)")
     parser.add_argument(
         "--lang",
         choices=("ch", "en"),
@@ -500,6 +503,28 @@ def main() -> None:
     if args.communication == "tcp":
         from bci_control_signal.keyboard.protobuf_transport import ProtobufPublisher
         outlet = ProtobufPublisher(args.protocol_host, args.protocol_port or 18765)
+    elif args.communication == "mtls":
+        from bci_control_signal.keyboard.protobuf_transport import ProtobufPublisher
+        from bci_control_signal.mtls import PeripheralMTLSConfig
+        mtls_config = None
+        if args.arm_ca or args.arm_cert or args.arm_key:
+            if not (args.arm_ca and args.arm_cert and args.arm_key):
+                parser.error("--communication mtls requires all of --arm-ca, --arm-cert and --arm-key when specified on CLI")
+            key_bytes = args.arm_key.read_bytes()
+            if b'ENCRYPTED' in key_bytes:
+                import getpass
+                key_password = getpass.getpass("Peripheral client key password: ")
+            else:
+                key_password = ''
+            mtls_config = PeripheralMTLSConfig(
+                host=args.protocol_host,
+                port=args.protocol_port or 18765,
+                ca_path=args.arm_ca,
+                cert_path=args.arm_cert,
+                key_path=args.arm_key,
+                password=key_password,
+            )
+        outlet = ProtobufPublisher(args.protocol_host, args.protocol_port or 18765, mtls_config=mtls_config)
     else:
         try:
             from pylsl import StreamInfo, StreamOutlet

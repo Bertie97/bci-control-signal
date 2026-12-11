@@ -691,6 +691,9 @@ def run(args, config, outlet):
                 destination = args._simulation_outlet
             if packet['simulation_target'] and packet.get('signal') in {s['signal'] for s in state.mapping.values()}:
                 packet['simulation_active'] = list(packet['active'])
+        if protocol == 'MTLS' and getattr(destination, 'gate', None) is None:
+            send_error = tr('mTLS 未配置，请点击“mTLS 设置”', 'mTLS not configured; click "mTLS settings"')
+            return
         try:
             destination.push_sample([json.dumps(packet, separators=(",", ":"))])
         except OSError as exc:
@@ -924,6 +927,34 @@ def run(args, config, outlet):
     speed.valueChanged.connect(adjust)
     gap.valueChanged.connect(adjust)
     trace_window = Traces(window, telemetry, [v['signal'] for m in (config['mappings'], TOOL_MAPPING) for v in m.values()], 'zh' if args.lang == 'ch' else 'en')
+    mtls_button = None
+    if protocol == 'MTLS':
+        mtls_button = QPushButton()
+        mtls_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        window.header.addWidget(mtls_button)
+
+        def open_mtls():
+            nonlocal send_error
+            from .qt_tls import configure as configure_mtls
+            previous = outlet.gate.config if getattr(outlet, 'gate', None) is not None else None
+            cfg = configure_mtls(
+                window,
+                previous,
+                language.language == 'en',
+                default_host=getattr(args, 'protocol_host', '127.0.0.1'),
+                default_port=getattr(args, 'protocol_port', None) or 18765,
+            )
+            if cfg is None:
+                return
+            try:
+                outlet.configure_mtls(cfg)
+            except (OSError, ValueError) as exc:
+                QMessageBox.warning(window, tr('外设 mTLS', 'Peripheral mTLS'), str(exc))
+                return
+            send_error = ''
+
+        mtls_button.clicked.connect(open_mtls)
+
     trace_button = QPushButton('实时曲线 ↗')
     window.header.addWidget(trace_button)
     trace_button.clicked.connect(trace_window.show)
@@ -947,6 +978,8 @@ def run(args, config, outlet):
         toggle_language.setText(tr('EN', '中文'))
         library_button.setText(tr('动作库 ↗', 'Action library ↗'))
         trace_button.setText(tr('实时曲线 ↗', 'Live traces ↗'))
+        if mtls_button is not None:
+            mtls_button.setText(tr('mTLS 设置', 'mTLS settings'))
         left.parentWidget().setTitle(tr('末端安全间隙', 'End-effector clearance'))
         right_box.parentWidget().setTitle(tr('键盘操作', 'Keyboard controls'))
         switch_state(wave.property('motionState'), force=True)

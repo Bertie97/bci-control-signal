@@ -18,6 +18,7 @@ dev = ["pytest>=8.0", "ruff>=0.9", "trustme>=1.2", "qrcode[pil]>=8"]
 [project.scripts]
 sm-bridge-tls = "bci_control_signal.sm_bridge.tls_runtime:main"
 ctrlsignal-keyboard = "bci_control_signal.keyboard.keyboard_lsl:main"
+ctrlsignal-joystick = "bci_control_signal.joystick.__main__:main"
 sm-bridge = "bci_control_signal.sm_bridge.bridge:main"
 
 [tool.hatch.build.targets.wheel]
