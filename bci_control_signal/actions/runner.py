@@ -1,17 +1,14 @@
-"""One in-flight synchronized group; advance only after receiver confirms stop."""
+"""Maintain one receiver-owned library request until completion or cancellation."""
 
-import copy
 import time
 import uuid
 
-from .catalog import execution_groups
 
 
 class ActionRunner:
     def __init__(self, publish, telemetry, clock=time.monotonic):
         self.publish, self.telemetry, self.clock = publish, telemetry, clock
-        self.steps = []
-        self.index = 0
+        self.action_id = None
         self.request_id = None
         self.status = "空闲"
         self.next_send = 0.0
@@ -22,38 +19,26 @@ class ActionRunner:
     def active(self):
         return self.request_id is not None
 
-    def start(self, action):
-        if self.active:
-            raise ValueError("已有流程执行中；请先取消")
-        groups = execution_groups(action["steps"])
-        steps = []
-        for group in groups:
-            if len(group) == 1 and group[0].get("wrist_deg") is None:
-                steps.append(group[0])
-            else:
-                steps.append({"kind": "coordinated", "steps": group,
-                              "timeout_s": min(s.get("timeout_s", 60) for s in group)})
-        if not steps:
-            raise ValueError("动作没有指令")
-        sample = self.telemetry.current_state()
-        if "joint_poses" not in sample or "pose" not in sample:
-            raise ValueError("需要新版桥接的完整位姿遥测")
-        self.authority_epoch = sample.get('authority_epoch')
-        self.steps, self.index = copy.deepcopy(steps), 0
-        self._next()
-
     @property
     def oscillating(self):
-        return self.active and self.steps[self.index]["kind"] == "joint_oscillation"
+        return self.active and self.action_id == 'joint-oscillation'
 
     def start_oscillation(self):
+        self.start_saved('joint-oscillation')
+
+    def start_saved(self, action_id):
         if self.active:
-            raise ValueError("已有流程执行中；请先取消")
+            raise ValueError('已有流程执行中；请先取消')
+        if not isinstance(action_id, str) or not action_id.strip():
+            raise ValueError('缺少有效动作 ID')
         self.authority_epoch = self.telemetry.current_state().get('authority_epoch')
-        self.steps = [{"kind": "joint_oscillation", "target": "end",
-                       "mode": "harmonic", "timeout_s": 60}]
-        self.index = 0
-        self._next()
+        self.action_id = action_id
+        self.request_id = str(uuid.uuid4())
+        self.sent_at = self.clock()
+        self.acknowledged = False
+        self.next_send = 0
+        self.status = '执行中'
+        self.tick()
 
     def _send(self, command):
         payload = {
@@ -65,22 +50,14 @@ class ActionRunner:
             "request_id": self.request_id,
         }
         if command == "start":
-            payload["primitive"] = self.steps[self.index]
+            payload["primitive"] = {'kind': 'library', 'target': self.action_id}
         self.publish(payload)
-
-    def _next(self):
-        self.request_id = str(uuid.uuid4())
-        self.sent_at = self.clock()
-        self.acknowledged = False
-        self.next_send = 0
-        self.status = f"执行 {self.index + 1}/{len(self.steps)}"
-        self.tick()
 
     def cancel(self, reason="已取消"):
         if self.active:
             self._send("cancel")
         self.request_id = None
-        self.steps = []
+        self.action_id = None
         self.status = reason
 
     def tick(self):
@@ -99,22 +76,17 @@ class ActionRunner:
         if result:
             self.acknowledged = True
             status = result["status"]
-            if status in ("succeeded", "timed_out"):
-                self.index += 1
-                if self.index == len(self.steps):
-                    self.request_id = None
-                    self.status = "全部完成"
-                else:
-                    self._next()
+            if status == 'timed_out':
+                self.cancel('步骤超时，动作已停止')
+                return
+            if status == 'succeeded':
+                self.request_id = self.action_id = None
+                self.status = "全部完成"
                 return
             if status in ("failed", "cancelled", "rejected"):
                 self.cancel(result.get("message") or status)
                 return
-            self.status = f"{self.index + 1}/{len(self.steps)} · {status}"
-        continuous = self.oscillating and result and result["status"] == "running"
-        if not continuous and now - self.sent_at > self.steps[self.index].get("timeout_s", 60) + 4:
-            self.cancel("步骤超时，已取消")
-            return
+            self.status = status
         if not self.acknowledged and now - self.sent_at > 2:
             self.cancel("未收到原子指令确认，已取消")
             return

@@ -14,6 +14,7 @@ enum DecMsgType {
   DEC_INITIAL_TRAINING = 6;
   DEC_CONTROL_CONTEXT = 7;
   DEC_CONTROL_CLASSIFICATION = 8;
+  DEC_CONTROL_REGRESSION = 9;
 }
 
 message Envelope {
@@ -32,6 +33,7 @@ message Decoder {
 }
 
 message Classification {
+  repeated bool is_value = 10; // Type 9: one flag per action_name (false: probability, true: raw value).
   enum Scale { PROBABILITY = 0; WEIGHT = 1; }
   bytes stream_session = 1; // 16 random bytes per producer/channel session
   uint64 sequence = 2; // starts at 1
@@ -40,6 +42,9 @@ message Classification {
   repeated Score scores = 4; // Entire distribution, unique labels; aligned with action_names.
   StreamInfo stream = 5; // Self-describing sample; publish current metadata after model changes.
   repeated string action_names = 6; // Ordered action names defined by upstream (decoder).
+  repeated double manual_rates = 7; // mm/s, rad/s, gripper register units/s
+  repeated float values = 8; // Upstream: in action_names order; mutually exclusive with scores.
+  repeated double continuous_values = 9; // Optional raw action parameters parallel to action_names. Never normalized.
   message StreamInfo {
     string name = 1;
     string type = 2;

@@ -73,6 +73,7 @@ def _build_file_descriptor():
             ("DEC_INITIAL_TRAINING", 6),
             ("DEC_CONTROL_CONTEXT", 7),
             ("DEC_CONTROL_CLASSIFICATION", 8),
+            ("DEC_CONTROL_REGRESSION", 9),
         ],
     )
 
@@ -85,6 +86,7 @@ def _build_file_descriptor():
     score.name = "Score"
     _add_field(score, "label", 1, _FDP.TYPE_STRING)
     _add_field(score, "value", 2, _FDP.TYPE_DOUBLE)
+    _add_field(classification, "continuous_values", 9, _FDP.TYPE_DOUBLE, repeated=True)
 
     stream_info = classification.nested_type.add()
     stream_info.name = "StreamInfo"
@@ -117,6 +119,7 @@ def _build_file_descriptor():
 
     _add_field(classification, "stream_session", 1, _FDP.TYPE_BYTES)
     _add_field(classification, "sequence", 2, _FDP.TYPE_UINT64)
+    _add_field(classification, "is_value", 10, _FDP.TYPE_BOOL, repeated=True)
     _add_field(
         classification,
         "scale",
@@ -140,6 +143,8 @@ def _build_file_descriptor():
         type_name=f".{_PACKAGE}.Classification.StreamInfo",
     )
     _add_field(classification, "action_names", 6, _FDP.TYPE_STRING, repeated=True)
+    _add_field(classification, "manual_rates", 7, _FDP.TYPE_DOUBLE, repeated=True)
+    _add_field(classification, "values", 8, _FDP.TYPE_FLOAT, repeated=True)
 
     # Decoder
     decoder = fdp.message_type.add()
@@ -178,6 +183,7 @@ DEC_INPUT_LEASE = 5
 DEC_INITIAL_TRAINING = 6
 DEC_CONTROL_CONTEXT = 7
 DEC_CONTROL_CLASSIFICATION = 8
+DEC_CONTROL_REGRESSION = 9
 
 Envelope = _message_factory.GetMessageClass(DESCRIPTOR.message_types_by_name["Envelope"])
 Decoder = _message_factory.GetMessageClass(DESCRIPTOR.message_types_by_name["Decoder"])
@@ -188,6 +194,7 @@ Classification = _message_factory.GetMessageClass(
 __all__ = [
     "Classification",
     "DEC_CONTROL_CLASSIFICATION",
+    "DEC_CONTROL_REGRESSION",
     "DEC_CONTROL_CONTEXT",
     "DEC_EFFECTOR_STATUS",
     "DEC_INITIAL_TRAINING",

@@ -98,12 +98,12 @@ def test_sm_bridge_cli_preset_and_config_import(tmp_path, monkeypatch):
     launched: list[tuple[BridgeConfig, str]] = []
     monkeypatch.setattr(qt_gui, "show", lambda cfg, lang: (launched.append((cfg, lang)), 0)[1])
 
-    assert bridge_main(["--preset", "glove_9class", "--lang", "en"]) == 0
-    assert launched[-1][0].task == "pneumatic_glove"
-    assert len(launched[-1][0].mappings) == 9
+    assert bridge_main(["--lang", "en"]) == 0
+    assert launched[-1][0].task == "arm_five"
+    assert not launched[-1][0].mappings and not launched[-1][0].outputs
     assert launched[-1][1] == "en"
 
-    assert bridge_main(["--preset", "drone", "--lang", "ch"]) == 0
+    assert bridge_main(["--legacy-lsl", "--lang", "ch"]) == 0
     assert launched[-1][0].task == "quadrotor_hover"
     assert len(launched[-1][0].mappings) == 4
 
@@ -133,29 +133,21 @@ def test_gui_preset_menu_and_cross_mode_config_import(tmp_path, monkeypatch):
     try:
         assert ui.tls_mode is True
         assert ui.lists[0].topLevelItemCount() == 6
-        assert ui.lists[1].topLevelItemCount() == 5
+        assert ui.lists[1].topLevelItemCount() == 6
 
-        menu_texts = [a.text() for a in ui.preset_menu.actions() if not a.isSeparator()]
-        assert menu_texts == [
-            "机械臂 6 类（5 路控制 + idle）",
-            "无人机 4 类",
-            "手套 9 类",
-            "从文件导入配置…",
-        ]
+        assert not hasattr(ui, 'preset_menu')
 
         # Switch TLS arm -> LSL glove 9-class via preset
-        ui.load_preset("glove_9class")
+        ui.load(preset_path('glove_9class'))
         app.processEvents()
         assert ui.tls_mode is False
         assert ui.config.task == "pneumatic_glove"
         assert ui.lists[0].topLevelItemCount() == 9
-        assert ui.lists[1].topLevelItemCount() == 8
+        assert ui.lists[1].topLevelItemCount() == 9
         assert "气动手套" in ui.heading.text()
 
         # Language toggle refreshes preset menu and heading
         ui.toggle()
-        en_menu_texts = [a.text() for a in ui.preset_menu.actions() if not a.isSeparator()]
-        assert en_menu_texts[2] == "Glove 9-class"
         assert "Pneumatic Glove" in ui.heading.text()
 
         # Import drone 4-class from file dialog
@@ -168,7 +160,7 @@ def test_gui_preset_menu_and_cross_mode_config_import(tmp_path, monkeypatch):
         assert ui.tls_mode is False
         assert ui.config.task == "quadrotor_hover"
         assert ui.lists[0].topLevelItemCount() == 4
-        assert ui.lists[1].topLevelItemCount() == 3
+        assert ui.lists[1].topLevelItemCount() == 4
 
         # Import arm 6-class back from file dialog -> switches back to TLS mode
         monkeypatch.setattr(

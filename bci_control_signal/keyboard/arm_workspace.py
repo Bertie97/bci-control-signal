@@ -44,7 +44,7 @@ def decode_workspace(raw, source_id, task):
 class WorkspaceSource:
     """All discovery and LSL reads stay off Tk's keypress/heartbeat thread."""
 
-    def __init__(self, stream_name, source_id, task):
+    def __init__(self, stream_name, source_id, task, *, discover=True):
         self.latest = None
         self.error = "等待接收端包络 / Waiting for workspace"
         self.updated = 0.0
@@ -52,7 +52,8 @@ class WorkspaceSource:
         self.thread = threading.Thread(
             target=self._run, args=(stream_name, source_id, task), daemon=True
         )
-        self.thread.start()
+        if discover:
+            self.thread.start()
 
     def _run(self, name, source, task):
         from pylsl import ContinuousResolver, StreamInlet

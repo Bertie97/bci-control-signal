@@ -86,10 +86,33 @@ class RoundedComboBox(QComboBox):
         view.viewport().setAutoFillBackground(False)
 
 
+class PassiveScrollArea(QScrollArea):
+    """Scroll area that yields keyboard events to the parent Window when active."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    def keyPressEvent(self, event):
+        win = self.window()
+        if getattr(win, "on_press", None) is not None:
+            event.ignore()
+            return
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event):
+        win = self.window()
+        if getattr(win, "on_release", None) is not None:
+            event.ignore()
+            return
+        super().keyReleaseEvent(event)
+
+
 class Window(QMainWindow):
     def __init__(self, title):
         super().__init__()
         self.on_press = self.on_release = self.on_close = self.on_blur = None
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setWindowTitle(f"{title} · v{VERSION_STRING}")
         self.setWindowIcon(QIcon(str(ASSETS / "active-intelligence-mark@2x.png")))
         workspace = QWidget()
@@ -112,7 +135,7 @@ class Window(QMainWindow):
         self.version_label = QLabel(f"v{VERSION_STRING}")
         self.header.addWidget(self.version_label)
         self.header.addStretch()
-        scroll = QScrollArea()
+        scroll = PassiveScrollArea()
         scroll.setWidgetResizable(True)
         layout.addWidget(scroll)
         content = QWidget()
@@ -129,22 +152,26 @@ class Window(QMainWindow):
             self.on_blur()
 
     def keyPressEvent(self, event):
-        if self.on_press and not event.isAutoRepeat():
-            self.on_press(
-                SimpleNamespace(
-                    keysym=key_name(event), keycode=event.nativeScanCode() or event.key()
+        if self.on_press:
+            if not event.isAutoRepeat():
+                self.on_press(
+                    SimpleNamespace(
+                        keysym=key_name(event), keycode=event.nativeScanCode() or event.key()
+                    )
                 )
-            )
+            event.accept()
         else:
             super().keyPressEvent(event)
 
     def keyReleaseEvent(self, event):
-        if self.on_release and not event.isAutoRepeat():
-            self.on_release(
-                SimpleNamespace(
-                    keysym=key_name(event), keycode=event.nativeScanCode() or event.key()
+        if self.on_release:
+            if not event.isAutoRepeat():
+                self.on_release(
+                    SimpleNamespace(
+                        keysym=key_name(event), keycode=event.nativeScanCode() or event.key()
+                    )
                 )
-            )
+            event.accept()
         else:
             super().keyReleaseEvent(event)
 

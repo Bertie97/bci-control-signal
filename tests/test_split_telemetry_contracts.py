@@ -50,6 +50,22 @@ def test_discovery_retains_both_matching_sources_for_display():
     assert telemetry_streams([sim], 'Arm') == [sim]
 
 
+def test_fence_display_follows_only_its_bridge_return():
+    source = TelemetrySource('Arm', 'keyboard', 'arm_reach', discover=False)
+    source.feedback_prefix = 'tls-this-host-'
+    relay, foreign, direct = map(stream_info,['tls-this-host-1','tls-other-host-1','arm-telemetry-1'])
+    source.select_streams([foreign,direct,relay])
+    box = dict(vertices_mm=[[x,y,z] for x in (0,1) for y in (0,1) for z in (0,1)])
+    sample = decode_telemetry(payload(event='fence_status',revision='test',enabled=False,
+                              boxes=[box],sample_timestamp=time.time()),'keyboard','arm_reach')
+    source.accept(sample,foreign.uid())
+    assert source.fence_status is None
+    source.accept(sample,relay.uid())
+    assert source.fence_status['boxes'] == [box]
+    source.select_streams([foreign,direct])
+    assert source.fence_status is None
+
+
 def test_discovery_does_not_choose_between_two_real_sources():
     from bci_control_signal.keyboard.arm_telemetry import telemetry_streams
     arms = [stream_info('arm-telemetry-1'), stream_info('arm-telemetry-2')]

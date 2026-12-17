@@ -10,6 +10,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 def resolve_output_protocol_path(path: str | Path) -> Path:
+    if str(path) == 'arm-library':
+        raise ValueError('机械臂动作库须通过下游 mTLS 连接获取')
     candidate = Path(path).expanduser()
     if candidate.is_absolute():
         return candidate
@@ -20,6 +22,9 @@ def resolve_output_protocol_path(path: str | Path) -> Path:
 def load_output_protocol(path: str | Path) -> tuple[str, str, dict[str, tuple[str, float]]]:
     resolved = resolve_output_protocol_path(path)
     data = json.loads(resolved.read_text(encoding="utf-8"))
+    if 'actions' in data:
+        from ..actions.catalog import smbridge_output_catalog
+        return 'BCI Arm Control', 'BCIControlSignal', smbridge_output_catalog(data)
     mappings = data.get("mappings")
     if not isinstance(mappings, dict) or not mappings:
         raise ValueError("protocol mappings must be a non-empty object")

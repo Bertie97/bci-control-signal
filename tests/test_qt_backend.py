@@ -102,6 +102,59 @@ def test_sm_qt_dropdown_graph_and_focus(app):
     win.close()
 
 
+def test_arm_library_shares_runtime_limits(app, tmp_path):
+    from bci_control_signal.keyboard.qt_arm import Library
+    from bci_control_signal.manual_rates import ManualRates
+
+    owner = ManualRates()
+    path = tmp_path / 'actions.json'
+    win = Library(None, path=path, rates=owner)
+    panel = win.runtime_rates
+    for i in range(3):
+        panel.sliders[i].setValue(42)
+        assert owner.sliders[i].value() == 42
+        owner.sliders[i].setMaximum(20)
+        assert panel.sliders[i].maximum() == panel.sliders[i].value() == 20
+    owner.setEnabled(False)
+    assert not panel.isEnabled()
+    assert not path.exists()
+    linear = win.limits['speed_mm_s']
+    assert linear.text() == '无'
+    win.store(False)
+    assert 'speed_mm_s' not in win.steps[0] and 'angular_speed_deg_s' not in win.steps[0]
+    linear.setValue(12)
+    win.store(True)
+    assert win.steps[0]['speed_mm_s'] == 12
+    linear.setValue(0)
+    win.store(True)
+    assert 'speed_mm_s' not in win.steps[0]
+    win.close()
+
+
+def test_arm_library_oscillation_controls(app, tmp_path):
+    from bci_control_signal.keyboard.qt_arm import Library
+
+    win = Library(None, lambda _: pytest.fail('unexpected dispatch'), None, None, tmp_path / 'library.json')
+    win.data['actions'] = [dict(id='osc', steps=[dict(kind='joint_oscillation', target='end', mode='harmonic')])]
+    win.load_action(0)
+    assert win.kind.currentText() == '关节振荡'
+    assert win.target.currentText() == win.tree.currentItem().text(1) == '机械臂整体'
+    win.set_language('en')
+    assert win.target.currentText() == win.tree.currentItem().text(1) == 'Whole arm'
+    assert win.roundtrip.isChecked() and not win.roundtrip.isEnabled()
+    assert win.cycles.value() == win.period.value() == 0
+    assert not win.cycles.isEnabled() and not win.period.isEnabled()
+    assert win.curve.isEnabled() and win.curve.currentData() == 'sine'
+    win.curve.setCurrentIndex(win.curve.findData('ramp_reset'))
+    win.store(True)
+    assert win.steps[0]['mode'] == 'ramp_reset' and 'reciprocating' not in win.steps[0]
+    win.kind.setCurrentIndex(0)
+    assert win.roundtrip.isEnabled() and not win.roundtrip.isChecked()
+    win.roundtrip.click()
+    assert win.cycles.isEnabled() and win.period.isEnabled() and win.cycles.value() == 1
+    win.close()
+
+
 def test_arm_library_draft_roundtrip(app, tmp_path):
     from bci_control_signal.keyboard.qt_arm import Library
     from bci_control_signal.actions import catalog
@@ -246,23 +299,34 @@ def test_qt_graph_condition_commit_cancel_and_move(app):
     def change():
         dlg = app.activeModalWidget()
         assert isinstance(dlg, QDialog)
-        dlg.findChildren(QDoubleSpinBox)[0].setValue(0.375)
+        dlg.findChildren(QDoubleSpinBox)[1].setValue(0.375)
         dlg.accept()
 
     QTimer.singleShot(0, change)
     graph.edit_condition(edge)
-    assert edge["condition_config"]["time_window_s"] == 0.375 and "R_0.375s" in edge["condition"]
+    assert edge['condition_config']['conditions'][0]['time_window_s'] == .375 and '0.375s' in edge['condition']
     source = graph.centers["forward"].toPoint()
     target = graph.centers["yaw_left"].toPoint()
-    QTest.mousePress(graph, Qt.MouseButton.LeftButton, pos=source)
+    QTest.mousePress(graph, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier, source)
     QTest.mouseMove(graph, target)
     QTest.mouseRelease(graph, Qt.MouseButton.LeftButton, pos=target)
     assert any(e["source"] == "forward" and e["target"] == "yaw_left" for e in graph.edges())
     dest = target + QPoint(12, -18)
-    QTest.mousePress(graph, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier, target)
+    QTest.mousePress(graph, Qt.MouseButton.LeftButton, pos=target)
     QTest.mouseMove(graph, dest)
-    QTest.mouseRelease(graph, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier, dest)
+    QTest.mouseRelease(graph, Qt.MouseButton.LeftButton, pos=dest)
     assert "yaw_left" in sm.config.policy_config["transition_positions"]
+    from PySide6.QtWidgets import QInputDialog
+    from unittest.mock import patch
+    with patch.object(QInputDialog, 'getText', return_value=('turn', True)):
+        graph.change_node('rename', 'yaw_left')
+    assert any(o.signal == 'turn' for o in sm.config.outputs)
+    assert sm.config.policy_config['state_inputs']['turn'] == 'yaw_left'
+    graph.change_node('delete', 'turn')
+    assert all(o.signal != 'turn' for o in sm.config.outputs)
+    with patch.object(QInputDialog, 'getText', return_value=('yaw_left', True)):
+        graph.change_node('add')
+    assert list(sm.config.policy_config['state_inputs']) == [o.signal for o in sm.config.outputs]
     sm.close()
 
 
@@ -349,10 +413,15 @@ def test_arm_independent_axes_and_gaps(app):
     assert len([1 for kind,_,o in win.charts[0].items if kind=='line' and o.get('width')==1.5])==2
     assert '0.006' in texts(win.charts[9]) and 'J7 (°)' in texts(win.charts[9])
     assert '暂无夹爪记录（非实测）' in texts(win.charts[10])
-    win.switch.click();win.sample([],20.015);win.render(20.1)
-    assert [s for t,s in win.history]==[set(),{'forward'},set()]
+    win.sample({'stick_up':.45,'click':1},20.015);win.render(20.1)
+    assert [s for t,s in win.history]==[{}, {'forward':1}, {'stick_up':.45,'click':1}]
     assert any(kind=='line' and len(points)>=12 for kind,points,_ in win.keys.items)
-    assert win.keys.isVisible() and '非实测' in win.status.text()
+    assert win.keys.isVisible() and all(c.isVisible() for c in win.charts)
+    assert '非实测' in ''.join(texts(win.keys)) and 'stick_up' in win.legend.text()
+    assert 'click' in win.legend.text() and 'forward' not in win.legend.text()
+    win.sample({'stick_up':0, 'click':0},20.2);win.render(20.2)
+    assert win.legend.text() == ''
+    assert any(kind=='line' and options.get('width')==2 for kind,_,options in win.keys.items)
     win.close()
 
 
@@ -373,3 +442,101 @@ def test_arm_key_groups_follow_signal_state(app):
     state.release_all();groups.update_active(state.active)
     assert not any(cap.property('held') for caps in groups.keys.values() for cap in caps)
     groups.close()
+
+
+def test_keyboard_legends_and_header(app):
+    from bci_control_signal.keyboard.qt_arm import KeyGroups, TOOL_MAPPING
+    from bci_control_signal.keyboard.qt_mode_button import ModeButton
+    mode = ModeButton(index=1)
+    header = mode.header_row()
+    assert header.itemAt(1).widget() is mode
+    assert mode.text() == '⇄' and '9路' in mode.title
+    mode.click()
+    assert '5路' in mode.title
+    groups = KeyGroups(TOOL_MAPPING)
+    groups.set_scheme(TOOL_MAPPING, mode=1)
+    assert set(groups.keys) == {spec['signal'] for spec in TOOL_MAPPING.values()}
+    groups.set_scheme({'Left': 'dec', 'Right': 'inc'}, hidden=True)
+    assert set(groups.keys) == {'dec', 'inc'}
+    assert all(cap.property('keycap') for caps in groups.keys.values() for cap in caps)
+
+
+def test_window_arrow_keys_reach_controller_instead_of_scrolling(app):
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtWidgets import QScrollArea, QWidget
+    from bci_control_signal.qt_ui import PassiveScrollArea, Window
+
+    win = Window("RM75 键盘控制器")
+    win.resize(400, 240)
+    inner_scroll = PassiveScrollArea()
+    inner_scroll.setWidgetResizable(True)
+    tall = QWidget()
+    tall.setMinimumSize(800, 1200)
+    inner_scroll.setWidget(tall)
+    win.body.addWidget(inner_scroll)
+
+    pressed, released = [], []
+    win.on_press = lambda e: pressed.append(e.keysym)
+    win.on_release = lambda e: released.append(e.keysym)
+    win.show()
+    app.processEvents()
+
+    outer_scroll = win.findChild(QScrollArea)
+    assert outer_scroll is not None
+    assert outer_scroll.focusPolicy() == Qt.FocusPolicy.NoFocus
+    assert inner_scroll.focusPolicy() == Qt.FocusPolicy.NoFocus
+
+    for qt_key, expected in (
+        (Qt.Key.Key_Up, "Up"),
+        (Qt.Key.Key_Down, "Down"),
+        (Qt.Key.Key_Left, "Left"),
+        (Qt.Key.Key_Right, "Right"),
+    ):
+        press_ev = QKeyEvent(QEvent.Type.KeyPress, qt_key, Qt.KeyboardModifier.NoModifier)
+        release_ev = QKeyEvent(QEvent.Type.KeyRelease, qt_key, Qt.KeyboardModifier.NoModifier)
+        app.sendEvent(inner_scroll, press_ev)
+        app.sendEvent(inner_scroll, release_ev)
+        assert pressed[-1] == expected
+        assert released[-1] == expected
+
+    assert outer_scroll.verticalScrollBar().value() == 0
+    assert inner_scroll.verticalScrollBar().value() == 0
+    assert inner_scroll.horizontalScrollBar().value() == 0
+    win.close()
+
+
+def test_controller_windows_keep_initial_focus_and_return_from_spinbox(app):
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtWidgets import QDoubleSpinBox
+    from bci_control_signal.qt_ui import Window
+
+    drone = DroneWindow(SimpleNamespace(task="quadrotor_hover", view_3d=False), LanguageState())
+    drone_pressed = []
+    drone.on_press = lambda e: drone_pressed.append(e.keysym)
+    drone.show()
+    app.processEvents()
+    assert drone.focusWidget() is drone
+    for qt_key in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Space):
+        app.sendEvent(drone.focusWidget(), QKeyEvent(QEvent.Type.KeyPress, qt_key, Qt.KeyboardModifier.NoModifier))
+    assert drone_pressed == ["Up", "Down", "Left", "Right", "space"]
+    drone.close()
+
+    win = Window("RM75 键盘控制器")
+    gap = QDoubleSpinBox()
+    gap.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+    gap.lineEdit().setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+    gap.lineEdit().returnPressed.connect(win.setFocus)
+    win.body.addWidget(gap)
+    win.show()
+    win.setFocus()
+    app.processEvents()
+    assert win.focusWidget() is win
+    gap.setFocus()
+    app.processEvents()
+    assert win.focusWidget() is gap
+    QTest.keyClick(gap.lineEdit(), Qt.Key.Key_Return)
+    app.processEvents()
+    assert win.focusWidget() is win
+    win.close()

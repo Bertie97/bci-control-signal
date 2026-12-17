@@ -5,9 +5,10 @@ from __future__ import annotations
 import math
 import threading
 import time
+import uuid
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QRadialGradient
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -18,17 +19,37 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
+    QSlider,
+    QSizePolicy,
     QSpinBox,
+    QStyle,
     QVBoxLayout,
     QWidget,
 )
 
+from ..fence import store as fence_store
+from ..fence.geometry import revision as fence_revision
+from ..keyboard.arm_modes import TOOL_MAPPING
+from ..keyboard.arm_telemetry import TelemetrySource
+from ..keyboard.arm_workspace import WorkspaceSource
 from ..keyboard.keyboard_lsl import ROOT as KEYBOARD_ROOT
 from ..keyboard.keyboard_lsl import load_config
+from ..keyboard.language import LanguageState
+from ..keyboard.qt_traces import Traces
+from ..qt_mtls import DownstreamMTLSFields
+from ..qt_manual_source import SourceTLSPanel, publication_status
+from ..spatial_input import velocity
 from ..qt_ui import RoundedComboBox, Window, application, group
+from .gamepad_widget import GAMEPAD_FIELDS, GamepadWidget
+from .dualsense import DualSense
+from .transport import GamepadArmTransport
+from .gyro_plot import GyroPlot
+from . import regression
 from .protocol import (
     JoystickCommand,
+    DEFAULT_DEADZONE,
     JoystickMapper,
     JoystickSample,
     JoystickSignalBridge,
@@ -57,16 +78,58 @@ def available_tasks() -> list[str]:
 class JoystickRadarWidget(QWidget):
     """Circular radar widget displaying real-time joystick XY vector, deadzone, and R button."""
 
+    virtual_input = Signal(object)
+
+    def pointer_sample(self, event):
+        radius = max(40., min(self.width(), self.height())/2 - 52.)
+        x = (event.position().x()-self.width()/2)/radius
+        y = (self.height()/2-event.position().y())/radius
+        mag = max(1., math.hypot(x,y))
+        return JoystickSample(x/mag, y/mag, math.hypot(x,y) < self._deadzone)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            sample = self.pointer_sample(event)
+            self._center_press = sample.button
+            if sample.button:
+                self._click_timer.start(150)
+            else:
+                self.virtual_input.emit(sample)
+
+    def mouseMoveEvent(self, event):
+        if event.buttons() & Qt.MouseButton.LeftButton:
+            sample = self.pointer_sample(event)
+            if self._center_press and sample.button:
+                return
+            self._center_press = False
+            self._click_timer.stop()
+            self.virtual_input.emit(JoystickSample(sample.x,sample.y,False))
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            if self._center_press and self._click_timer.isActive():
+                self.virtual_input.emit(JoystickSample(0.,0.,True))
+            self.cancel_gesture()
+            self.virtual_input.emit(None)
+
+    def cancel_gesture(self):
+        self._click_timer.stop()
+        self._center_press = False
+
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
+        self._center_press = False
+        self._click_timer = QTimer(self, singleShot=True)
+        self._click_timer.timeout.connect(lambda: self.virtual_input.emit(JoystickSample(0.,0.,True)))
         self.setMinimumSize(300, 300)
         self._x = 0.0
         self._y = 0.0
         self._button = False
-        self._deadzone = 0.25
-        self._primary_action = "IDLE"
+        self._deadzone = DEFAULT_DEADZONE
+        self._active_keys: tuple[str, ...] = ()
         self._invert_x = False
         self._invert_y = False
+        self._swap_xy = False
 
     def set_state(
         self,
@@ -75,17 +138,19 @@ class JoystickRadarWidget(QWidget):
         y: float,
         button: bool,
         deadzone: float,
-        primary_action: str,
+        active_keys: tuple[str, ...],
         invert_x: bool = False,
         invert_y: bool = False,
+        swap_xy: bool = False,
     ) -> None:
         self._x = max(-1.0, min(1.0, float(x)))
         self._y = max(-1.0, min(1.0, float(y)))
         self._button = bool(button)
-        self._deadzone = max(0.05, min(0.95, float(deadzone)))
-        self._primary_action = primary_action
+        self._deadzone = max(0.0, min(0.95, float(deadzone)))
+        self._active_keys = active_keys
         self._invert_x = bool(invert_x)
         self._invert_y = bool(invert_y)
+        self._swap_xy = bool(swap_xy)
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -94,7 +159,7 @@ class JoystickRadarWidget(QWidget):
 
         rect = self.rect()
         side = min(rect.width(), rect.height())
-        margin = 34.0
+        margin = 52.0
         radius = max(40.0, (side / 2.0) - margin)
         cx = rect.width() / 2.0
         cy = rect.height() / 2.0
@@ -132,7 +197,7 @@ class JoystickRadarWidget(QWidget):
         p.drawLine(QPointF(cx - radius, cy), QPointF(cx + radius, cy))
         p.drawLine(QPointF(cx, cy - radius), QPointF(cx, cy + radius))
 
-        # Direction labels (W / S / A / D)
+        # Direction labels
         label_font = QFont(self.font())
         label_font.setPointSize(11)
         label_font.setBold(True)
@@ -140,14 +205,14 @@ class JoystickRadarWidget(QWidget):
         directions = (
             ("W", QPointF(cx, cy - radius - 14)),
             ("S", QPointF(cx, cy + radius + 16)),
-            ("A", QPointF(cx - radius - 16, cy + 4)),
-            ("D", QPointF(cx + radius + 16, cy + 4)),
+            ("A", QPointF(cx - radius - 24, cy)),
+            ("D", QPointF(cx + radius + 24, cy)),
         )
         for key, pos in directions:
-            active = self._primary_action == key
+            active = key.lower() in self._active_keys
             p.setPen(QColor("#007970" if active else "#5a718c"))
             p.drawText(
-                QRectF(pos.x() - 16, pos.y() - 12, 32, 24), Qt.AlignmentFlag.AlignCenter, key
+                QRectF(pos.x() - 24, pos.y() - 12, 48, 24), Qt.AlignmentFlag.AlignCenter, JOYSTICK_FIELDS[key]
             )
 
         # Center R button ring
@@ -177,31 +242,51 @@ class JoystickRadarWidget(QWidget):
         p.setFont(info_font)
         p.setPen(QColor("#4c6480"))
         inv_tags = []
+        if self._swap_xy:
+            inv_tags.append("XY换")
         if self._invert_x:
             inv_tags.append("X反")
         if self._invert_y:
             inv_tags.append("Y反")
         inv_text = f" · {'/'.join(inv_tags)}" if inv_tags else ""
         btn_state = "按下" if self._button else "松开"
-        badge = f"X={self._x:+.2f}  Y={self._y:+.2f}  R={btn_state}{inv_text}"
+        badge = f"X={self._x:+.2f}  Y={self._y:+.2f}  click={btn_state}{inv_text}"
         badge_rect = QRectF(12, rect.height() - 24, rect.width() - 24, 18)
         p.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge)
         p.end()
+
+
+JOYSTICK_FIELDS = {'IDLE': 'idle', 'W': 'up', 'S': 'down', 'A': 'left', 'D': 'right', 'R': 'click'}
+
+
+def _action_readout(active_keys: tuple[str, ...]) -> str:
+    keys = tuple(key.upper() for key in active_keys)
+    actions = " + ".join(JOYSTICK_FIELDS[key] for key in keys) or "idle"
+    return f"当前动作：{actions}（{' + '.join(keys)}）" if keys else '当前动作：idle'
 
 
 class JoystickWindow(Window):
     """Main Qt window for serial joystick discovery, radar display, and mTLS/LSL control."""
 
     def __init__(self, initial_args=None):
-        super().__init__("摇杆控制")
-        self.resize(860, 620)
+        self.gamepad = bool(getattr(initial_args, 'gamepad', False))
+        super().__init__('游戏手柄控制' if self.gamepad else '摇杆控制')
+        self._virtual_sample = None
+        self._home_stop = False
+        self._usb = DualSense() if self.gamepad else None
+        self._manual_source = None
+        self._sample_at = 0.
         self._args = initial_args
 
-        self._mapper = JoystickMapper(
-            deadzone=getattr(initial_args, "deadzone", 0.25),
-            invert_x=getattr(initial_args, "invert_x", False),
-            invert_y=getattr(initial_args, "invert_y", False),
-        )
+        self.settings = QSettings('BCI-Control', 'Gamepad' if self.gamepad else 'Joystick')
+        def option(key, default):
+            if self.gamepad and key != 'deadzone':
+                return default
+            override = getattr(initial_args, key, None)
+            return self.settings.value(key, default, type=type(default)) if override is None else override
+        self._mapper = JoystickMapper(deadzone=option('deadzone', DEFAULT_DEADZONE), invert_x=option('invert_x', False),
+                                      invert_y=option('invert_y', False), swap_xy=option('swap_xy', False))
+        self._active_low = option('button_active_low', False)
         self._task_name = getattr(initial_args, "task", "arm_reach")
         self._task_config = load_config(self._task_name)
         self._signal_bridge = JoystickSignalBridge(self._task_config["mappings"])
@@ -217,6 +302,22 @@ class JoystickWindow(Window):
         self._lsl_transport: TaskLSLTransport | None = None
         self._last_sent_action = "IDLE"
         self._last_tls_send_at = 0.0
+        self._last_session_at = 0.0
+        self._last_chart_at = 0.0
+
+        self._source_id = f"bci-{self._task_name}-joystick-{uuid.uuid4()}"
+        self._language = LanguageState("zh")
+        self._fence_scene = fence_store.load()
+        self._fence_rev = fence_revision(self._fence_scene)
+        stream_name = str(self._task_config.get("stream_name", "BCI Arm Control"))
+        self._telemetry = TelemetrySource(stream_name, self._source_id, self._task_name)
+        self._workspace = WorkspaceSource(stream_name, self._source_id, self._task_name)
+        trace_signals = [
+            v["signal"]
+            for m in (self._task_config["mappings"], TOOL_MAPPING)
+            for v in m.values()
+        ]
+        self._trace_window = Traces(self, self._telemetry, GAMEPAD_FIELDS + regression.AXES if self.gamepad else trace_signals, "zh")
 
         self._tls_paths: dict[str, Path | None] = {
             "arm_ca": getattr(initial_args, "arm_ca", None),
@@ -225,7 +326,13 @@ class JoystickWindow(Window):
         }
 
         self._build_ui()
+        self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._refresh_ports()
+        self.ensurePolished()
+        content = self.body.sizeHint()
+        screen = self.screen().availableGeometry()
+        self.resize(min(screen.width() - 16, max(1180, content.width() + 48)),
+                    min(screen.height() - 48, max(840, content.height() + 144)))
         self.on_close = self._handle_close
 
         self._timer = QTimer(self)
@@ -234,20 +341,42 @@ class JoystickWindow(Window):
         self._timer.start()
 
     def _build_ui(self) -> None:
+        self.fence_btn = QPushButton("三维围栏")
+        self.fence_btn.clicked.connect(self._open_fence_editor)
+        self.header.addWidget(self.fence_btn)
+
+        self.trace_btn = QPushButton("实时曲线 ↗")
+        self.trace_btn.clicked.connect(self._trace_window.show)
+        self.header.addWidget(self.trace_btn)
+
         top_row = QHBoxLayout()
         self.body.addLayout(top_row)
 
         # Left column: Radar + live action readout
-        radar_col = group(top_row, "摇杆雷达")
-        self.radar = JoystickRadarWidget()
+        left_col = QVBoxLayout()
+        top_row.addLayout(left_col, 1)
+        radar_col = group(left_col, "双摇杆手柄" if self.gamepad else "摇杆雷达")
+        self.radar = GamepadWidget() if self.gamepad else JoystickRadarWidget()
+        self.radar.virtual_input.connect(self._virtual_input)
+        if self.screen().availableGeometry().width() < 900:
+            self.radar.setMinimumSize(240, 240)
         radar_col.addWidget(self.radar)
 
-        self.action_badge = QLabel("当前动作：IDLE")
+        self.action_badge = QLabel(_action_readout(()))
         self.action_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.action_badge.setStyleSheet(
-            "background:#eaf1f8;color:#104b53;border-radius:6px;padding:6px 10px;font-weight:600;"
-        )
+        self.action_badge.setStyleSheet('background:#eaf1f8;color:#104b53;padding:1px 6px;')
+        self.action_badge.setFixedHeight(self.action_badge.fontMetrics().height() + 6)
+        self.action_badge.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         radar_col.addWidget(self.action_badge)
+        radar_col.addWidget(QLabel('操作日志'))
+        self.action_log = QPlainTextEdit()
+        self.action_log.setReadOnly(True)
+        self.action_log.setMaximumBlockCount(500)
+        radar_col.setStretch(0, 3)
+        radar_col.addWidget(self.action_log, 2)
+        self._logged_keys = None
+        self._logged_publication = None
+        self._logged_status = None
 
         # Right column: Serial + Axis/Task + Output Transport
         right_col = QVBoxLayout()
@@ -282,32 +411,64 @@ class JoystickWindow(Window):
         self.serial_connect_btn.clicked.connect(self._toggle_serial)
         baud_row.addWidget(self.serial_connect_btn)
         serial_box.addLayout(baud_row)
+        if self.gamepad:
+            serial_box.parentWidget().setTitle('手柄连接')
+            for row in (port_row, baud_row):
+                for i in range(row.count()):
+                    row.itemAt(i).widget().hide()
+            self.usb_status = QLabel()
+            self.motion_status = QLabel()
+            serial_box.addWidget(self.usb_status)
+            motion_row = QHBoxLayout()
+            self.gyro_plot = GyroPlot()
+            motion_row.addWidget(self.gyro_plot)
+            motion_row.addWidget(self.motion_status, 1)
+            motion_tools = QHBoxLayout()
+            self.motion_switch = QCheckBox('重力感应')
+            self.motion_switch.setChecked(self._usb.motion_enabled)
+            self.motion_switch.toggled.connect(self._toggle_motion)
+            motion_tools.addWidget(self.motion_switch)
+            motion_tools.addStretch()
+            self.zero_attitude_btn = QPushButton('归零')
+            self.zero_attitude_btn.setToolTip('校准并归零：保持手柄静止 1.5 秒')
+            self.zero_attitude_btn.setAccessibleName('姿态归零')
+            self.zero_attitude_btn.setEnabled(False)
+            self.zero_attitude_btn.clicked.connect(self._zero_attitude)
+            motion_tools.addWidget(self.zero_attitude_btn)
+            self.reconnect_btn = QPushButton()
+            self.reconnect_btn.setFixedSize(40, 32)
+            self.reconnect_btn.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_BrowserReload))
+            self.reconnect_btn.setToolTip('刷新并重连手柄')
+            self.reconnect_btn.setAccessibleName('刷新并重连手柄')
+            self.reconnect_btn.clicked.connect(self._reconnect_pad)
+            motion_tools.addWidget(self.reconnect_btn)
+            serial_box.addLayout(motion_row)
+            serial_box.addLayout(motion_tools)
 
         # 2. Axis Inversion & Task Config Group
-        axis_box = group(right_col, "轴向与任务映射（WSAD + 中键 R）")
-        inv_row = QHBoxLayout()
-        self.invert_x_cb = QCheckBox("反转 X 轴")
-        self.invert_x_cb.setChecked(self._mapper.invert_x)
-        self.invert_x_cb.toggled.connect(self._on_axis_option_changed)
-        inv_row.addWidget(self.invert_x_cb)
-
-        self.invert_y_cb = QCheckBox("反转 Y 轴")
-        self.invert_y_cb.setChecked(self._mapper.invert_y)
-        self.invert_y_cb.toggled.connect(self._on_axis_option_changed)
-        inv_row.addWidget(self.invert_y_cb)
-
-        self.active_low_cb = QCheckBox("中键低电平触发")
-        self.active_low_cb.setChecked(getattr(self._args, "button_active_low", False))
-        inv_row.addWidget(self.active_low_cb)
-        inv_row.addStretch()
-        axis_box.addLayout(inv_row)
-
+        axis_box = group(right_col, "任务与速度" if self.gamepad else "轴向与任务映射")
         task_form = QFormLayout()
+        if not self.gamepad:
+            inv_row = QHBoxLayout()
+            self.invert_x_cb = QCheckBox("反转 X 轴")
+            self.invert_y_cb = QCheckBox("反转 Y 轴")
+            self.swap_xy_cb = QCheckBox("交换 X/Y 轴")
+            self.active_low_cb = QCheckBox("中键低电平触发")
+            for box, checked in ((self.invert_x_cb, self._mapper.invert_x),
+                                 (self.invert_y_cb, self._mapper.invert_y),
+                                 (self.swap_xy_cb, self._mapper.swap_xy),
+                                 (self.active_low_cb, self._active_low)):
+                box.setChecked(checked)
+                box.toggled.connect(self._on_axis_option_changed)
+                inv_row.addWidget(box)
+            inv_row.addStretch()
+            axis_box.addLayout(inv_row)
         self.deadzone_spin = QDoubleSpinBox()
-        self.deadzone_spin.setRange(0.05, 0.90)
-        self.deadzone_spin.setSingleStep(0.05)
-        self.deadzone_spin.setValue(self._mapper.deadzone)
-        self.deadzone_spin.valueChanged.connect(self._on_axis_option_changed)
+        self.deadzone_spin.setRange(0, 90)
+        self.deadzone_spin.setDecimals(0)
+        self.deadzone_spin.setSuffix('%')
+        self.deadzone_spin.setValue(self._mapper.deadzone * 100)
+        self.deadzone_spin.valueChanged.connect(self._on_deadzone_changed)
         task_form.addRow("死区阈值", self.deadzone_spin)
 
         self.task_combo = RoundedComboBox()
@@ -317,50 +478,37 @@ class JoystickWindow(Window):
             self.task_combo.setCurrentText(self._task_name)
         self.task_combo.currentTextChanged.connect(self._on_task_changed)
         task_form.addRow("Task 配置", self.task_combo)
+
+        from ..manual_rates import ManualRates
+        self.speeds = ManualRates()
+        self.speeds.changed.connect(lambda: self._send_session('update'))
+        task_form.addRow(self.speeds)
+
         axis_box.addLayout(task_form)
 
         # 3. Output Transport Group (mTLS Arm 5-way default + LSL fallback)
-        tx_box = group(right_col, "执行端连接（机械臂 5 路 mTLS / LSL）")
+        tx_box = group(right_col, "控制输出")
         tx_form = QFormLayout()
 
         self.transport_combo = RoundedComboBox()
+        self.transport_combo.addItem("SMbridge 输入流（mTLS）", "smbridge")
         self.transport_combo.addItem("机械臂 mTLS（--communication tls）", "tls")
-        self.transport_combo.addItem("机械臂配对 mTLS（--communication paired）", "paired")
-        self.transport_combo.addItem("Task LSL 控制流", "lsl")
-        default_tx = getattr(self._args, "transport", "tls")
+        if not self.gamepad:
+            self.transport_combo.addItem("机械臂配对 mTLS（--communication paired）", "paired")
+            self.transport_combo.addItem("Task LSL 控制流", "lsl")
+        default_tx = getattr(self._args, "transport", "smbridge")
         tx_idx = self.transport_combo.findData(default_tx)
         if tx_idx >= 0:
             self.transport_combo.setCurrentIndex(tx_idx)
         self.transport_combo.currentIndexChanged.connect(self._update_transport_fields)
         tx_form.addRow("传输方式", self.transport_combo)
 
-        host_row = QHBoxLayout()
-        self.arm_host_edit = QLineEdit(getattr(self._args, "arm_host", "127.0.0.1"))
-        self.arm_port_spin = QSpinBox()
-        self.arm_port_spin.setRange(1, 65535)
-        self.arm_port_spin.setValue(getattr(self._args, "arm_port", 18765))
-        host_row.addWidget(self.arm_host_edit, 1)
-        host_row.addWidget(QLabel(":"))
-        host_row.addWidget(self.arm_port_spin)
-        tx_form.addRow("机械臂地址", host_row)
-
-        self.cert_buttons: dict[str, QPushButton] = {}
-        for key, label, filt in (
-            ("arm_ca", "机械臂可信 CA", "CA (*.crt *.pem)"),
-            ("arm_cert", "客户端证书 / 二维码", "Certificate (*.crt *.pem *.png *.jpg *.jpeg)"),
-            ("arm_key", "客户端私钥", "Key (*.key *.pem)"),
-        ):
-            btn = QPushButton(self._tls_paths[key].name if self._tls_paths[key] else "选择文件…")
-            btn.clicked.connect(
-                lambda _=False, k=key, lbl=label, f=filt: self._pick_tls_file(k, lbl, f)
-            )
-            self.cert_buttons[key] = btn
-            tx_form.addRow(label, btn)
-
-        self.arm_password_edit = QLineEdit()
-        self.arm_password_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.arm_password_edit.setPlaceholderText("无口令可留空")
-        tx_form.addRow("私钥口令", self.arm_password_edit)
+        self._downstream_mtls = None
+        self.source_tls = SourceTLSPanel(self._args)
+        tx_form.addRow(self.source_tls)
+        self.publication_label = QLabel(publication_status(None))
+        tx_form.addRow('发布状态', self.publication_label)
+        self._tx_form = tx_form
 
         tx_box.addLayout(tx_form)
 
@@ -373,23 +521,31 @@ class JoystickWindow(Window):
         tx_box.addWidget(self.tx_connect_btn)
 
         self._update_transport_fields()
-        self.status.setText("就绪：请选择串口并连接摇杆")
+        self.status.setText('就绪：自动检测 USB 或蓝牙手柄' if self.gamepad else '就绪：请选择串口并连接摇杆')
 
-    def _pick_tls_file(self, key: str, label: str, file_filter: str) -> None:
-        chosen, _ = QFileDialog.getOpenFileName(self, label, filter=file_filter)
-        if chosen:
-            path = Path(chosen)
-            self._tls_paths[key] = path
-            self.cert_buttons[key].setText(path.name)
-            self.cert_buttons[key].setToolTip(str(path))
+    def _probe_transport(self, cfg, timeout):
+        from ..mtls import probe_peripheral_mtls
+        from ..sm_bridge.paired_arm import probe_pairing
+        probe = probe_pairing if self.transport_combo.currentData() == 'paired' else probe_peripheral_mtls
+        return probe(cfg, timeout)
 
     def _update_transport_fields(self) -> None:
         is_tls = self.transport_combo.currentData() in ("tls", "paired")
-        self.arm_host_edit.setEnabled(is_tls)
-        self.arm_port_spin.setEnabled(is_tls)
-        self.arm_password_edit.setEnabled(is_tls)
-        for btn in self.cert_buttons.values():
-            btn.setEnabled(is_tls)
+        upstream = self.transport_combo.currentData() == 'smbridge'
+        self._tx_form.setRowVisible(self.publication_label, upstream)
+        self._tx_form.setRowVisible(self.source_tls, upstream)
+        self.speeds.setVisible(True)
+        self.tx_connect_btn.setText('发布到 SMbridge' if upstream else '连接执行端')
+        if is_tls and self._downstream_mtls is None:
+            self._downstream_mtls = DownstreamMTLSFields(
+                self, self._tx_form, en=False, probe=self._probe_transport, resize_on_change=False,
+                host=getattr(self._args, 'arm_host', '127.0.0.1'), port=getattr(self._args, 'arm_port', 18765),
+                key_path=self._tls_paths['arm_key'], cert_path=self._tls_paths['arm_cert'], ca_path=self._tls_paths['arm_ca'])
+        if self._downstream_mtls is not None:
+            self._tx_form.setRowVisible(self._downstream_mtls.summary_container, is_tls)
+            if not is_tls:
+                self._downstream_mtls.retry.stop()
+                self._downstream_mtls.advanced_toggle.setChecked(False)
 
     def _refresh_ports(self) -> None:
         current = self.port_combo.currentData()
@@ -407,10 +563,61 @@ class JoystickWindow(Window):
                     self.port_combo.setCurrentIndex(idx)
                     break
 
+    def _on_deadzone_changed(self, percent: float) -> None:
+        self._mapper.deadzone = percent / 100
+        self.settings.setValue('deadzone', self._mapper.deadzone)
+
     def _on_axis_option_changed(self) -> None:
         self._mapper.invert_x = self.invert_x_cb.isChecked()
         self._mapper.invert_y = self.invert_y_cb.isChecked()
-        self._mapper.deadzone = self.deadzone_spin.value()
+        self._mapper.swap_xy = self.swap_xy_cb.isChecked()
+        self._active_low = self.active_low_cb.isChecked()
+        for key in ('invert_x', 'invert_y', 'swap_xy'):
+            self.settings.setValue(key, getattr(self._mapper, key))
+        self.settings.setValue('button_active_low', self._active_low)
+
+    def _send_session(self, phase: str) -> None:
+        rates = self.speeds.output_values(self._telemetry.control_status)
+        if isinstance(self._arm_transport, ArmProtobufMTLSTransport):
+            try:
+                self._arm_transport.send_session(
+                    phase,
+                    manual_rates=rates,
+                    fence_scene=self._fence_scene,
+                    fence_revision=self._fence_rev,
+                )
+            except Exception:
+                pass
+        if self._lsl_transport is not None:
+            try:
+                self._lsl_transport.send_session(
+                    phase,
+                    active=self._signal_bridge.state.active,
+                    manual_rates=rates,
+                    fence_scene=self._fence_scene,
+                    fence_revision=self._fence_rev,
+                )
+            except Exception:
+                pass
+
+    def _apply_fence(self, draft: dict) -> None:
+        fence_store.save(draft)
+        self._fence_scene = draft
+        self._fence_rev = fence_revision(draft)
+        self._send_session("update")
+        self.status.setText("三维围栏已更新并同步")
+
+    def _open_fence_editor(self) -> None:
+        from ..fence.editor import FenceEditor
+
+        FenceEditor(
+            self,
+            self._fence_scene,
+            self._apply_fence,
+            self._telemetry,
+            self._language,
+            self._workspace,
+        ).exec()
 
     def _on_task_changed(self, task_name: str) -> None:
         if not task_name:
@@ -459,11 +666,12 @@ class JoystickWindow(Window):
                     continue
                 sample = parse_joystick_frame(
                     frame,
-                    button_active_low=self.active_low_cb.isChecked(),
+                    button_active_low=self._active_low,
                 )
                 if sample is not None:
                     with self._serial_lock:
                         self._latest_sample = sample
+                        self._sample_at = time.monotonic()
         except Exception as exc:
             self._serial_error = str(exc)
         finally:
@@ -480,38 +688,73 @@ class JoystickWindow(Window):
         self.status.setText("串口已断开")
 
     def _toggle_transport(self) -> None:
-        if self._arm_transport is not None or self._lsl_transport is not None:
+        if self._manual_source or self._arm_transport is not None or self._lsl_transport is not None:
             self._disconnect_transport()
             return
 
         mode = self.transport_combo.currentData()
+        if self.gamepad and self._home_stop:
+            return
         try:
-            if mode in ("tls", "paired"):
+            if mode == 'smbridge':
+                labels = GAMEPAD_FIELDS if self.gamepad else tuple(JOYSTICK_FIELDS.values())
+                if self.source_tls.output_mode.currentData():
+                    labels = regression.LABELS if self.gamepad else ('dx','dy','click')
+                    if self.gamepad:
+                        self._regression = regression.GamepadRegression()
+                self._manual_source = self.source_tls.start('manual-gamepad' if self.gamepad else 'manual-joystick', labels=labels)
+                if not self._manual_source:
+                    return
+                self._manual_source.feedback_source_id = self._source_id
+                self._telemetry.feedback_prefix = self._manual_source.feedback_prefix
+                self.publication_label.setText(publication_status(self._manual_source))
+            elif mode in ("tls", "paired"):
+                ds = self._downstream_mtls.validate_and_build()
                 cfg = ArmTLSConfig(
-                    arm_host=self.arm_host_edit.text().strip(),
-                    arm_port=self.arm_port_spin.value(),
-                    arm_ca=self._tls_paths["arm_ca"],
-                    arm_cert=self._tls_paths["arm_cert"],
-                    arm_key=self._tls_paths["arm_key"],
-                    arm_password=self.arm_password_edit.text(),
+                    arm_host=ds.host,
+                    arm_port=ds.port,
+                    arm_ca=ds.ca_path,
+                    arm_cert=ds.cert_path,
+                    arm_key=ds.key_path,
+                    arm_password=ds.password,
                 )
                 if mode == "tls":
-                    self._arm_transport = ArmProtobufMTLSTransport(cfg, task=self._task_name)
+                    if self.gamepad and self._task_name != 'arm_reach':
+                        raise ValueError('机械臂直连需要 arm_reach 任务')
+                    transport_type = GamepadArmTransport if self.gamepad else ArmProtobufMTLSTransport
+                    self._arm_transport = transport_type(
+                        cfg, task=self._task_name, source_id=self._source_id
+                    )
+                    self._arm_transport.send_session('update', fence_scene=self._fence_scene,
+                        fence_revision=self._fence_rev, manual_rates=self.speeds.output_values(self._telemetry.control_status))
                     self.status.setText(f"已通过 Protobuf mTLS 连接机械臂：{cfg.arm_host}:{cfg.arm_port}")
                 else:
-                    self._arm_transport = ArmMTLSTransport(cfg)
+                    self._arm_transport = ArmMTLSTransport(cfg, source_id=self._source_id)
                     self.status.setText(f"已通过配对 mTLS 连接机械臂：{cfg.arm_host}:{cfg.arm_port}")
             else:
-                self._lsl_transport = TaskLSLTransport(self._task_config)
+                self._lsl_transport = TaskLSLTransport(self._task_config, source_id=self._source_id)
+                self._send_session("update")
                 self.status.setText(f"已启动 Task LSL 控制流：{self._task_name}")
         except Exception as exc:
-            QMessageBox.warning(self, "执行端连接失败", str(exc))
+            if self._arm_transport is not None:
+                self._arm_transport.close()
+                self._arm_transport = None
+            title = '发布失败' if mode == 'smbridge' else '执行端连接失败'
+            self._log_event(f'{title}：{exc}')
+            QMessageBox.warning(self, title, str(exc))
             return
 
-        self.tx_connect_btn.setText("断开执行端")
+        self.tx_connect_btn.setText("停止发布" if self._manual_source else "断开执行端")
         self.transport_combo.setEnabled(False)
 
     def _disconnect_transport(self) -> None:
+        self._trace_window.sample((), time.time())
+        if self._manual_source:
+            self._manual_source.close()
+            self._manual_source = None
+            self._telemetry.feedback_prefix = None
+            self.source_tls.set_running(False)
+        self._send_session("stop")
         if self._arm_transport is not None:
             try:
                 self._arm_transport.close()
@@ -528,9 +771,119 @@ class JoystickWindow(Window):
             self._lsl_transport = None
         self.tx_connect_btn.setText("连接执行端")
         self.transport_combo.setEnabled(True)
-        self.status.setText("执行端已断开")
+        self._update_transport_fields()
+        if self.transport_combo.currentData() == 'smbridge':
+            self.publication_label.setText(publication_status(None))
+            self.publication_label.setToolTip('')
+        else:
+            self.status.setText("执行端已断开")
+
+    def _virtual_input(self, sample):
+        self._virtual_sample = sample
+        if sample is None:
+            with self._serial_lock:
+                self._latest_sample = JoystickSample(0.,0.,False)
+                self._sample_at = time.monotonic()
+        if hasattr(self, '_timer'):
+            self._tick()
+
+    def event(self, event):
+        if event.type() in (QEvent.Type.WindowDeactivate, QEvent.Type.Hide) and hasattr(self,'radar'):
+            self.radar.cancel_gesture()
+            if self._virtual_sample is not None:
+                self._virtual_input(None)
+        return super().event(event)
+
+    def _log_event(self, text):
+        self.action_log.appendPlainText(f'[{time.strftime("%H:%M:%S")}] {text}')
+
+    def _log_changes(self, keys, action):
+        if keys != self._logged_keys:
+            self._log_event(action)
+            self._logged_keys = keys
+        if self.transport_combo.currentData() == 'smbridge':
+            publication = (self.publication_label.text(), self.publication_label.toolTip())
+            if publication != self._logged_publication:
+                self._log_event(' · '.join(filter(None, publication)))
+                self._logged_publication = publication
+        if not self.gamepad and self.status.text() != self._logged_status:
+            self._logged_status = self.status.text()
+            self._log_event(self._logged_status)
+
+    def _zero_attitude(self):
+        self.gyro_plot.pose.start_calibration()
+        self._tick()
+
+    def _toggle_motion(self, enabled):
+        self._usb.set_motion_enabled(enabled)
+        self._tick()
+
+    def _reconnect_pad(self):
+        self._usb.reconnect()
+        self.gyro_plot.sample(None, None, time.monotonic())
+        if hasattr(self, '_regression'):
+            self._regression = regression.GamepadRegression()
+        self._tick()
 
     def _tick(self) -> None:
+        if self._manual_source:
+            self._manual_source.manual_rates = tuple(self.speeds.output_values(self._telemetry.control_status))
+        if self.gamepad:
+            physical = self._usb.poll(self._mapper.deadzone)
+            self._home_stop = bool(physical.get('home') or (self._virtual_sample or {}).get('home'))
+            if self._home_stop:
+                if any(t is not None for t in (self._manual_source, self._arm_transport, self._lsl_transport)):
+                    self._disconnect_transport()
+                    self._log_event('Home 急停：手柄输出已关闭')
+                return
+            if isinstance(self._arm_transport, GamepadArmTransport):
+                try:
+                    self._arm_transport.update(physical, self._usb.pad is not None,
+                        self.speeds.output_values(self._telemetry.control_status), self._fence_rev)
+                except Exception as exc:
+                    self._arm_transport.close()
+                    self._arm_transport = None
+                    self._disconnect_transport()
+                    self.status.setText(f'机械臂发送失败，已断开：{exc}')
+            fields = self._virtual_sample or physical or {'idle': 1.}
+            self.radar.hardware = physical if self._virtual_sample is None else {}
+            pad = self._usb.pad
+            self.radar.grips = {name for key, name in ((0x224,'m1'), (0x225,'m2'))
+                                if pad and key in pad.key_map}
+            self.radar.update()
+            self.usb_status.setText(self._usb.status)
+            motion = self._usb.motion
+            pose = None
+            if motion and all(i in motion.axes for i in range(6)):
+                pose = self.gyro_plot.sample(tuple(motion.axes[i] for i in (3, 4, 5)),
+                                             tuple(motion.axes[i] for i in (0, 1, 2)), time.monotonic())
+                if self.gyro_plot.pose.calibration is not None:
+                    self.motion_status.setText('校准中，请保持静止')
+                elif pose is None:
+                    self.motion_status.setText('等待稳定的重力读数')
+                else:
+                    angles = pose.toEulerAngles()
+                    self.motion_status.setText(f'X 上仰　{angles.x():+.1f}°\n'
+                                               f'Y 左转　{angles.y():+.1f}°\n'
+                                               f'Z 左倾　{angles.z():+.1f}°')
+            else:
+                self.gyro_plot.sample(None, None, time.monotonic())
+                self.motion_status.setText('未收到体感数据' if self._usb.motion_enabled else '重力感应已关闭')
+            self.zero_attitude_btn.setEnabled(pose is not None)
+            if self._manual_source:
+                if self._manual_source.regression:
+                    fields = self._regression.sample(fields, pose, self._mapper.deadzone)
+                    fields['pad_present'] = float(pad is not None or self._virtual_sample is not None)
+                self._manual_source.update_fields(fields)
+                self.publication_label.setText(publication_status(self._manual_source))
+                self.publication_label.setToolTip(self._manual_source.tls_error)
+            self._trace_window.sample(fields,time.time())
+            readout = ' + '.join(f'{k}: {v:.2f}' for k,v in fields.items())
+            self.action_badge.setText(f'当前动作：{readout}')
+            keys = frozenset(fields)
+            self._log_changes(keys, '空闲' if 'idle' in fields else readout)
+            self._refresh_traces(time.monotonic(),time.time())
+            return
         if self._serial_error:
             err = self._serial_error
             self._serial_error = None
@@ -539,31 +892,59 @@ class JoystickWindow(Window):
 
         with self._serial_lock:
             sample = self._latest_sample
+            if self._manual_source and time.monotonic() - self._sample_at > .25:
+                sample = JoystickSample(0., 0., False)
 
-        cmd = self._mapper.map_sample(sample)
+        cmd = self._mapper.map_sample(self._virtual_sample or sample)
         self._latest_command = cmd
+        if self._manual_source:
+            if self._manual_source.regression:
+                dx, dy = velocity(cmd.x, cmd.y, deadzone=self._mapper.deadzone)
+                fields = dict(dx=dx, dy=dy, click=float(cmd.button))
+                self._manual_source.update_fields(fields)
+                self._trace_window.sample(fields,time.time())
+            else:
+                self._manual_source.update(JOYSTICK_FIELDS[cmd.primary_action])
+                self._trace_window.sample([JOYSTICK_FIELDS[cmd.primary_action]],time.time())
+            self.publication_label.setText(publication_status(self._manual_source))
+            self.publication_label.setToolTip(self._manual_source.tls_error)
 
         self.radar.set_state(
             x=cmd.x,
             y=cmd.y,
             button=cmd.button,
             deadzone=self._mapper.deadzone,
-            primary_action=cmd.primary_action,
+            active_keys=cmd.active_keys,
             invert_x=self._mapper.invert_x,
             invert_y=self._mapper.invert_y,
+            swap_xy=self._mapper.swap_xy,
         )
 
-        keys_text = " + ".join(k.upper() for k in cmd.active_keys) if cmd.active_keys else "IDLE"
-        self.action_badge.setText(f"当前动作：{cmd.primary_action}   |   按键：{keys_text}")
+        readout = _action_readout(cmd.active_keys)
+        if self._manual_source and self._manual_source.regression:
+            readout = f'当前速度：dx {dx:+.2f}  dy {dy:+.2f}  click {int(cmd.button)}'
+        self.action_badge.setText(readout)
+        self._log_changes(cmd.active_keys, readout if cmd.active_keys else '空闲')
 
         now = time.monotonic()
+        wall_now = time.time()
+        rates = self.speeds.output_values(self._telemetry.control_status)
         if self._arm_transport is not None:
             if (
                 cmd.primary_action != self._last_sent_action
                 or (now - self._last_tls_send_at) >= 0.05
             ):
                 try:
-                    self._arm_transport.send_action(cmd.primary_action)
+                    if isinstance(self._arm_transport, ArmProtobufMTLSTransport):
+                        self._arm_transport.send_action(
+                            cmd.primary_action,
+                            manual_rates=rates,
+                            fence_revision=self._fence_rev,
+                        )
+                        self._trace_window.sample(self._arm_transport.active_signals, wall_now)
+                    else:
+                        self._arm_transport.send_action(cmd.primary_action, manual_rates=rates)
+                        self._trace_window.sample([JOYSTICK_FIELDS[cmd.primary_action]],wall_now)
                     self._last_sent_action = cmd.primary_action
                     self._last_tls_send_at = now
                 except Exception as exc:
@@ -574,14 +955,37 @@ class JoystickWindow(Window):
             events = self._signal_bridge.apply(cmd)
             active = self._signal_bridge.state.active
             for ev in events:
-                self._lsl_transport.send_event(ev, active)
+                self._lsl_transport.send_event(
+                    ev, active, manual_rates=rates, fence_revision=self._fence_rev
+                )
             for ev in self._signal_bridge.state.updates():
-                self._lsl_transport.send_event(ev, active)
+                self._lsl_transport.send_event(
+                    ev, active, manual_rates=rates, fence_revision=self._fence_rev
+                )
+            self._trace_window.sample(active, wall_now)
+
+        if (now - self._last_session_at) >= 0.5:
+            if isinstance(self._arm_transport, ArmProtobufMTLSTransport) or self._lsl_transport is not None:
+                self._send_session("alive")
+            self._last_session_at = now
+
+        self._refresh_traces(now,wall_now)
+
+    def _refresh_traces(self,now,wall_now):
+        if (now - self._last_chart_at) >= 0.1:
+            if self._trace_window.isVisible():
+                self._trace_window.render(wall_now)
+            self._last_chart_at = now
 
     def _handle_close(self) -> None:
         self._timer.stop()
+        if self._usb:
+            self._usb.close()
         self._stop_serial()
         self._disconnect_transport()
+        self._trace_window.close()
+        self._workspace.close()
+        self._telemetry.close()
         self.close()
         app = application()
         app.quit()
@@ -592,3 +996,4 @@ def run_gui(args=None) -> None:
     win = JoystickWindow(args)
     win.show()
     app.exec()
+

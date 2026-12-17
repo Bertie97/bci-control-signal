@@ -67,7 +67,9 @@ def test_real_qt_recovery_button(monkeypatch, accept, expires, expected):
     monkeypatch.setattr(qt_arm, 'TelemetrySource', lambda *_: telemetry)
     monkeypatch.setattr(qt_arm, 'WorkspaceSource', lambda *_: workspace)
     monkeypatch.setattr(qt_arm.fence_store, 'load', lambda: scene)
-    monkeypatch.setattr(qt_arm.catalog, 'load', lambda *_: dict(schema_version=1, actions=[]))
+    wave_action = dict(id='joint-oscillation', name='Wave', key='', steps=[
+        dict(kind='joint_oscillation', target='end', mode='sine')])
+    monkeypatch.setattr(qt_arm.catalog, 'load', lambda *_: dict(schema_version=1, actions=[wave_action]))
     monkeypatch.setattr(qt_arm, 'time', lambda: clock[0])
 
     def answer(*_):
@@ -82,7 +84,7 @@ def test_real_qt_recovery_button(monkeypatch, accept, expires, expected):
             if not accept:
                 telemetry.fence_status = telemetry.recovery_status = None
                 key = SimpleNamespace(keysym='w', keycode=25)
-                mode = next(c for c in window.findChildren(QComboBox) if c.findText('9-DOF Reduced Freedom Arm Control') >= 0)
+                mode = window.findChild(qt_arm.ModeButton)
                 grip = SimpleNamespace(keysym='r', keycode=27)
                 for first, second in [(key,grip), (grip,key)]:
                     pos = len(sent)
@@ -101,10 +103,19 @@ def test_real_qt_recovery_button(monkeypatch, accept, expires, expected):
                 assert len(sent) == before and len(sim_packets) == 4
                 assert sim_packets[1]['simulation_active'] == ['forward','gripper_open']
                 assert {p['simulation_target'] for p in sim_packets} == {'sim-test'}
-                telemetry.command_route = lambda: (1,None)
                 wave = next(b for b in window.findChildren(QPushButton) if b.property('motionState') == 'off')
                 wave.click()
+                assert sim_packets[-1]['primitive'] == {'kind':'library', 'target':wave_action['id']}
+                assert sim_packets[-1]['simulation_target'] == 'sim-test'
+                window.on_press(SimpleNamespace(keysym='space', keycode=65))
+                atomic = [p for p in sim_packets if p['signal'] == 'atomic']
+                assert [p['command'] for p in atomic] == ['start', 'cancel']
+                assert atomic[0]['request_id'] == atomic[1]['request_id']
+                assert len(sent) == before
+                telemetry.command_route = lambda: (1,None)
+                wave.click()
                 assert sent[-1]['command'] == 'start'
+                assert sent[-1]['primitive'] == {'kind':'library', 'target':wave_action['id']}
                 assert sent[-1]['active'] == ['atomic']
                 window.on_press(grip)
                 next(t for t in window.findChildren(qt_arm.QTimer) if t.interval() == 1000).timeout.emit()
@@ -115,7 +126,7 @@ def test_real_qt_recovery_button(monkeypatch, accept, expires, expected):
                 window.on_press(SimpleNamespace(keysym='space', keycode=65))
                 assert [p['command'] for p in sent if p['signal']=='atomic'] == ['start','cancel']
                 window.on_press(key)
-                mode.setCurrentIndex(1)
+                mode.click()
                 count = len(sent)
                 window.on_press(key)
                 assert len(sent) == count
@@ -123,7 +134,10 @@ def test_real_qt_recovery_button(monkeypatch, accept, expires, expected):
                 window.on_press(key)
                 assert sent[-1]['signal'] == qt_arm.TOOL_MAPPING['w']['signal']
                 window.on_release(key)
-                next(b for b in window.findChildren(QPushButton) if b.text() == 'Hidden joint: Off').click()
+                from PySide6.QtTest import QTest
+                QTest.mousePress(mode, qt_arm.Qt.MouseButton.LeftButton)
+                QTest.qWait(710)
+                QTest.mouseRelease(mode, qt_arm.Qt.MouseButton.LeftButton)
                 picker = next(c for c in window.findChildren(QComboBox) if c.findData('夹爪') >= 0)
                 picker.setCurrentIndex(picker.findData('夹爪'))
                 arrow = SimpleNamespace(keysym='Left', keycode=113)

@@ -18,6 +18,7 @@ message Decoder {
   repeated string active = 6;
   optional string action = 7;
   optional double speed_percent = 8;
+  repeated double manual_rates = 19; // mm/s, rad/s, gripper register units/s
   optional string fence_revision = 9;
   oneof payload {
     Motion motion = 10;

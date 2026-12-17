@@ -80,12 +80,12 @@ def observe_decoder(message):
         print(f"MSG_DECODER {enum_name(dec.DecMsgType, decoder.type)}")
 
 
-async def session(reader, writer, role, display_name, udp_port, bench_lease, on_decoder=None):
+async def session(reader, writer, role, display_name, udp_port, bench_lease, on_decoder=None, on_status=None):
     clock = Clock()
     peer_ip = writer.get_extra_info("peername")[0]
     udp = None
     lease_task = None
-    allowed = console_online = pong_reported = False
+    allowed = console_online = False
     try:
         while True:
             # A pending approval can spend time both queued and on screen.
@@ -95,9 +95,6 @@ async def session(reader, writer, role, display_name, udp_port, bench_lease, on_
                 pong = envelope(clock, role, node.NODE_DATAHUB, dm.MSG_HEARTBEAT)
                 pong.heartbeat.pong = True
                 await send_message(writer, pong)
-                if not pong_reported:
-                    print("Heartbeat ping received, pong sent.")
-                    pong_reported = True
             elif hub and message.type == dm.MSG_CLIENT_AUTHORIZATION:
                 a = message.client_authorization
                 if a.type != auth.CLIENT_AUTHORIZATION_STATUS:
@@ -106,19 +103,24 @@ async def session(reader, writer, role, display_name, udp_port, bench_lease, on_
                 print(label)
                 if not allowed and a.status in (auth.CLIENT_AUTHORIZATION_STATUS_PENDING,
                                                 auth.CLIENT_AUTHORIZATION_STATUS_DISPLAYING):
+                    if on_status: on_status(label)
                     continue
                 if a.status != auth.CLIENT_AUTHORIZATION_STATUS_ALLOWED:
                     raise PermissionError(f"Authorization ended: {label}, retry_after_seconds={a.retry_after_seconds}")
                 if a.key.role != role:
                     raise ValueError("Authorized role differs from --role. Check the target port.")
                 allowed = True
-                if udp_port and udp is None:
+                if on_status: on_status('authorized')
+                if udp_port and udp is None and a.connection_id:
                     if len(a.connection_id) != 16:
                         raise ValueError("Clock sync requires a 16-byte connection ID")
                     udp, _ = await asyncio.get_running_loop().create_datagram_endpoint(
                         lambda: ClockResponder(clock, peer_ip, role, a.connection_id),
                         local_addr=("0.0.0.0", udp_port))
                     print(f"Clock responder listening on UDP {udp_port}")
+                    if on_status: on_status(f'UDP 校时监听：{udp_port}')
+                elif udp_port and not a.connection_id and on_status:
+                    on_status('上游未提供 connection_id，跳过 UDP 校时')
             elif hub and message.type == dm.MSG_CONNECTION:
                 connection = message.connection
                 if connection.type == conn.CONN_DISCONNECT and connection.disconnect:

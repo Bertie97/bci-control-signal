@@ -431,7 +431,7 @@ def run(args: Any, config: dict[str, Any], outlet: Any) -> None:
             raise ValueError("已有流程正在执行，请先取消")
         for item in state.release_all():
             publish(item)
-        runner.start(action)
+        runner.start_saved(action['id'])
 
     from bci_control_signal.keyboard.oscillation_switch import OscillationSwitch
 

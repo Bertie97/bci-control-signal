@@ -4,7 +4,7 @@ import copy
 import json
 import math
 import uuid
-from time import time
+from time import monotonic, time
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QPixmap
@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QCheckBox,
     QDoubleSpinBox,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -22,7 +23,7 @@ from PySide6.QtWidgets import (
     QTreeWidgetItem,
     QPushButton,
     QSlider,
-    QScrollArea,
+    QSpinBox,
     QSizePolicy,
     QWidget,
     QVBoxLayout,
@@ -30,16 +31,17 @@ from PySide6.QtWidgets import (
 
 from bci_control_signal.actions import catalog, i18n
 from bci_control_signal.actions.runner import ActionRunner
-from bci_control_signal.qt_ui import ASSETS, Plot, RoundedComboBox, Window, application, group
+from bci_control_signal.qt_ui import ASSETS, PassiveScrollArea, Plot, RoundedComboBox, Window, application, group
 
 from .arm_telemetry import TelemetrySource
-from .arm_modes import CONTROL_MODE_NAMES, TOOL_MAPPING, THIRD_POSITION_MAPPING, THIRD_ORIENTATION_MAPPING, TOOL_HINTS, THIRD_HINTS
+from .arm_modes import TOOL_MAPPING, THIRD_POSITION_MAPPING, THIRD_ORIENTATION_MAPPING, TOOL_HINTS, THIRD_HINTS
 from ..fence import store as fence_store
 from ..fence.geometry import revision
 from .arm_workspace import WorkspaceSource, draw_section
 from .language import LanguageState
 from .physical_keys import PhysicalKeyGuard, X11Keys
 from .qt_traces import Traces
+from .qt_mode_button import ModeButton
 from .state import SignalState
 
 
@@ -63,7 +65,7 @@ def manual_key_policy(mode, key, mapping, active):
 
 
 class Library(QDialog):
-    def __init__(self, parent, start, runner, source, path=catalog.DEFAULT_PATH):
+    def __init__(self, parent, start=None, runner=None, source=None, path=None, *, rates=None):
         super().__init__(parent)
         self.setWindowTitle("机械臂 · 动作库")
         self.language = 'zh'
@@ -79,7 +81,8 @@ class Library(QDialog):
             QDoubleSpinBox:disabled {background:#f3f5f5;color:#859397;}
         ''')
         self.path = path
-        self.data = catalog.load(path)
+        self.remote = self.revision = None
+        self.data = catalog.load(path) if path is not None else {'schema_version': 1, 'actions': []}
         self.runner, self.source = runner, source
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 16, 20, 10)
@@ -97,8 +100,14 @@ class Library(QDialog):
         self.status = QLabel()
         header.addWidget(self.status)
         header.addStretch()
-        self.button(header, "执行当前流程", lambda: start(self.draft())).setProperty('role', 'primary')
-        self.button(header, "停止 / 取消流程 (Esc)", lambda: runner.cancel("操作员取消")).setProperty('role', 'stop')
+        def run_saved():
+            action = self.draft()
+            if action not in self.data['actions']:
+                raise ValueError('请先保存动作，再执行')
+            start(action)
+        if start and runner:
+            self.button(header, "执行当前流程", run_saved).setProperty('role', 'primary')
+            self.button(header, "停止 / 取消流程 (Esc)", lambda: runner.cancel("操作员取消")).setProperty('role', 'stop')
         row = QHBoxLayout()
         layout.addLayout(row)
         side = group(row, "我的动作")
@@ -109,6 +118,13 @@ class Library(QDialog):
         side.addWidget(self.choices)
         self.button(side, "新建动作", lambda: self.load_action(-1))
         self.button(side, "删除选中动作", self.delete_action)
+        self.button(side, '管理 control: 字段', self.edit_bridge_fields)
+        if rates is not None:
+            from ..manual_rates import ManualRates
+            side.addWidget(QLabel('运行速度上限'))
+            self.runtime_rates = ManualRates()
+            self.runtime_rates.link_to(rates)
+            side.addWidget(self.runtime_rates)
         main = group(row, "")
         meta = QHBoxLayout()
         main.addLayout(meta)
@@ -120,6 +136,10 @@ class Library(QDialog):
             meta.addWidget(QLabel(title))
             meta.addWidget(field)
         meta.addStretch()
+        self.action_field = QLineEdit()
+        self.action_field.setPlaceholderText('默认使用动作 ID')
+        meta.addWidget(QLabel('桥接字段 action:'))
+        meta.addWidget(self.action_field)
         self.button(meta, "保存动作库", self.save_action).setProperty('role', 'primary')
         self.tree = QTreeWidget()
         self.tree.setRootIsDecorated(False)
@@ -140,7 +160,7 @@ class Library(QDialog):
         form = QHBoxLayout()
         main.addLayout(form)
         self.kind, self.target, self.mode = RoundedComboBox(), RoundedComboBox(), RoundedComboBox()
-        self.kind.addItems(["关节角度", "空间位姿"])
+        self.kind.addItems(["关节角度", "空间位姿", "控制指令", "关节振荡", "末端 Z 高度", "夹爪目标", "持续摆动"])
         for label, box in [("类型", self.kind), ("对象", self.target), ("操作", self.mode)]:
             form.addWidget(QLabel(label))
             form.addWidget(box, 1)
@@ -170,13 +190,35 @@ class Library(QDialog):
         self.limits = {}
         limits = QHBoxLayout()
         main.addLayout(limits)
+        self.roundtrip = QCheckBox('往返运动')
+        self.curve = RoundedComboBox()
+        for code, labels in catalog.PROFILE_LABELS.items():
+            self.curve.addItem(labels[0], code)
+        motion = QHBoxLayout()
+        main.addLayout(motion)
+        motion.addWidget(self.roundtrip)
+        motion.addWidget(self.curve)
+        self.cycles = QSpinBox()
+        self.cycles.setRange(0, 1000)
+        self.cycles.setValue(1)
+        self.cycles.setSpecialValueText('持续')
+        self.period = QDoubleSpinBox()
+        self.period.setRange(0, 120)
+        self.period.setSingleStep(.2)
+        self.period.setSpecialValueText('自动')
+        for title, field in [('次数',self.cycles),('最短周期 s',self.period)]:
+            motion.addWidget(QLabel(title))
+            motion.addWidget(field)
+        motion.addStretch()
         for key, title, hi, value in [
-            ("speed_mm_s", "线速度上限 mm/s", 100, 20),
-            ("angular_speed_deg_s", "角速度上限 °/s", 20, 10),
+            ("speed_mm_s", "线速度上限 mm/s", 100, 0),
+            ("angular_speed_deg_s", "角速度上限 °/s", 20, 0),
             ("timeout_s", "超时 s", 300, 60),
         ]:
             field = QDoubleSpinBox()
-            field.setRange(1, hi)
+            field.setRange(1 if key == 'timeout_s' else 0, hi)
+            if key != 'timeout_s':
+                field.setSpecialValueText('无')
             field.setValue(value)
             limits.addWidget(QLabel(title))
             limits.addWidget(field)
@@ -196,6 +238,8 @@ class Library(QDialog):
         layout.addWidget(self.path_label)
         self.kind.currentIndexChanged.connect(self.fields)
         self.mode.currentIndexChanged.connect(self.refresh_capture)
+        self.mode.currentIndexChanged.connect(self.refresh_motion)
+        self.roundtrip.toggled.connect(self.refresh_motion)
         self.tree.currentItemChanged.connect(self.select_step)
         self.choices.currentRowChanged.connect(self.load_action)
         self.fields()
@@ -211,7 +255,7 @@ class Library(QDialog):
     def set_language(self, selected):
         self.language = selected
         self.setWindowTitle(self.display('机械臂 · 动作库'))
-        self.path_label.setText(self.display(f'配置保存：{self.path}'))
+        self.path_label.setText(self.display(f'配置保存：{self.path or "机械臂（mTLS）"}'))
         for setter, text in self.fixed_text:
             setter(self.display(text))
         self.tree.setHeaderLabels([self.display(s) for s in ('顺序', '对象', '操作', '目标 / 变化量', '衔接', '腕部 °')])
@@ -220,20 +264,43 @@ class Library(QDialog):
         pose = self.kind.currentIndex() == 1
         if pose:
             self.target.setItemText(self.target.findData('end'), self.display('末端'))
+        if self.kind.currentIndex() == 3:
+            self.target.setItemText(0, self.display('机械臂整体'))
+        if self.kind.currentIndex() == 5:
+            self.target.setItemText(0,self.display('夹爪'))
         self.axes[0].setText('X mm' if pose else self.display('角度 °'))
         for i in range(self.mode.count()):
-            self.mode.setItemText(i, self.display(self.verbs[self.mode.itemData(i)]))
+            code = self.mode.itemData(i)
+            self.mode.setItemText(i, self.display(self.verbs.get(code, self.mode.itemText(i))))
         for i, step in enumerate(self.steps):
             item = self.tree.topLevelItem(i)
-            item.setText(1, self.display('末端') if step['target'] == 'end' else step['target'])
-            item.setText(2, self.display(self.verbs[step['mode']]))
+            item.setText(1, self.step_object(step))
+            item.setText(2, self.step_label(step))
             item.setText(4, self.display('同时' if step.get('execution') == 'with_previous' else '之后'))
         self.refresh_capture()
 
     verbs = {'absolute': '直线移动到', 'relative': '相对位移', 'set': '变更为', 'increase': '增加', 'decrease': '减少'}
 
+    def step_object(self, step):
+        if step['kind'] == 'joint_oscillation':
+            return self.display('机械臂整体')
+        if step['kind'] == 'gripper_target':
+            return self.display('夹爪')
+        return self.display('末端') if step.get('target') == 'end' else step.get('target','')
+
+    def step_label(self, step):
+        if step['kind'] == 'sweep':
+            return '相对启动角往返' if step['target'] == 'J7' else '固定中心俯仰往返'
+        if step['kind'] == 'height_parameter':
+            return '设置末端 Z 高度'
+        if step['kind'] == 'gripper_target':
+            return '夹爪合拢' if step['target'] == 'close' else '夹爪归零'
+        if step['kind'] == 'control_command':
+            return catalog.CONTROL_COMMAND_LABELS[step['command']][self.language == 'en']
+        return self.display(self.verbs.get(step.get('mode'), '关节振荡'))
+
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_Escape:
+        if event.key() == Qt.Key.Key_Escape and self.runner is not None:
             if not event.isAutoRepeat():
                 self.runner.cancel("操作员取消")
             event.accept()
@@ -241,7 +308,8 @@ class Library(QDialog):
         super().keyPressEvent(event)
 
     def closeEvent(self, event):
-        self.runner.cancel("动作库窗口关闭，流程已取消")
+        if self.runner is not None:
+            self.runner.cancel("动作库窗口关闭，流程已取消")
         event.accept()
 
     def button(self, layout, title, fn):
@@ -261,33 +329,93 @@ class Library(QDialog):
     def refresh_capture(self):
         mode = self.mode.currentData()
         self.capture_button.setText(self.display('重置' if mode == 'relative' else '获取当前'))
-        self.capture_button.setEnabled(mode in ('set', 'absolute', 'relative'))
+        self.capture_button.setEnabled(mode == 'relative' or (self.source is not None and mode in ('set','absolute','height')))
+
+    def refresh_motion(self):
+        kind = self.kind.currentIndex()
+        optional = kind in (0, 1) and self.roundtrip.isChecked()
+        self.cycles.setEnabled(optional)
+        self.period.setEnabled(optional)
+        self.curve.setEnabled(optional or kind in (3,6) or self.mode.currentData() in ('j7_sweep', 'flange_sweep'))
 
     def fields(self):
         pose = self.kind.currentIndex() == 1
         previous = self.target.currentData()
         self.target.clear()
-        for i in range(1, 8):
-            self.target.addItem(f'J{i}', f'J{i}')
+        if self.kind.currentIndex() == 6:
+            self.target.addItem('J7（相对启动角）','J7')
+            self.target.addItem('法兰（绝对俯仰角）','end')
+        elif self.kind.currentIndex() == 5:
+            self.target.addItem(self.display('夹爪'),'gripper')
+        elif self.kind.currentIndex() == 3:
+            self.target.addItem(self.display('机械臂整体'), 'end')
+        else:
+            for i in range(1, 8):
+                self.target.addItem(f'J{i}', f'J{i}')
         if pose:
             self.target.addItem(self.display('末端'), 'end')
         self.target.setCurrentIndex(max(0, self.target.findData(previous)))
         self.mode.clear()
+        special = self.kind.currentIndex() >= 2
+        self.target.setEnabled(not special or self.kind.currentIndex() == 6)
+        self.roundtrip.setEnabled(not special)
+        kind = self.kind.currentIndex()
+        if special or getattr(self, '_motion_kind', None) == 3:
+            self.roundtrip.setChecked(kind in (3,6))
+            self.cycles.setValue(0 if kind in (3,6) else 1)
+            self.period.setValue(0)
+        self._motion_kind = kind
+        self.roundtrip.setToolTip('全关节振荡固定为持续往返，周期由执行器自动确定。' if kind == 3 else '')
+        if kind == 3:
+            self.curve.setCurrentIndex(self.curve.findData('sine'))
+        self.values[0].setEnabled(kind not in (3,5))
+        self.values[0].setMinimum(-5001 if kind == 4 else -5000)
+        self.values[0].setSpecialValueText('未设置' if kind == 4 else '')
         for name, code in (
             [("直线移动到", "absolute"), ("相对位移", "relative")]
             if pose
             else [("变更为", "set"), ("增加", "increase"), ("减少", "decrease")]
         ):
             self.mode.addItem(self.display(name), code)
+        if special:
+            self.mode.clear()
+            if self.kind.currentIndex() == 2:
+                for code, labels in catalog.CONTROL_COMMAND_LABELS.items():
+                    self.mode.addItem(labels[self.language == 'en'], code)
+                self.values[0].setValue(1)
+            elif kind == 4:
+                self.mode.addItem('绝对 Z（保持 XY 和姿态）','height')
+                self.values[0].setValue(-5001)
+            elif kind == 5:
+                self.mode.addItem('合拢','close')
+                self.mode.addItem('归零','zero')
+            elif kind == 6:
+                self.mode.addItem('持续往返','sweep')
+                self.values[0].setValue(-60)
+                self.values[1].setValue(15)
+            else:
+                self.mode.addItem('关节振荡', 'harmonic')
         self.axes[0].setText("X mm" if pose else self.display("角度 °"))
+        if special:
+            self.axes[0].setText({2:'持续时间 s',4:'Z mm'}.get(kind,''))
         for axis, field, title in zip(self.axes[1:], self.values[1:], ('Y mm', 'Z mm', 'Rx °', 'Ry °', 'Rz °')):
             axis.setText(title if pose else '')
             field.setEnabled(pose)
+        if kind == 6:
+            self.axes[0].setText('下端点 °')
+            self.axes[1].setText('上端点 °')
+            self.values[1].setEnabled(True)
 
     def capture(self):
         mode = self.mode.currentData()
         if mode == "relative":
             values = [0] * 6
+        elif mode == 'height':
+            sample = self.source.current_state()
+            position = sample.get('pose') or sample.get('position')
+            if not position or len(position)<3 or not math.isfinite(position[2]) or abs(position[2])>5:
+                raise ValueError('没有有效的实测末端 Z 高度')
+            values = [position[2]*1000]
         elif mode in ("set", "absolute"):
             sample = self.source.current_state()
             name = self.target.currentData()
@@ -314,15 +442,36 @@ class Library(QDialog):
         step = dict(
             target=target,
             mode=self.mode.currentData(),
-            **{k: f.value() for k, f in self.limits.items()},
+            **{k: f.value() for k, f in self.limits.items() if f.value()},
         )
-        if self.kind.currentIndex():
+        if self.kind.currentIndex() == 6:
+            step.update(kind='sweep', low_deg=self.values[0].value(), high_deg=self.values[1].value(), profile=self.curve.currentData())
+            step.pop('mode')
+            step.pop('speed_mm_s', None)
+        elif self.kind.currentIndex() == 4:
+            z = self.values[0].value()
+            step.update(kind='height_parameter',target='end',height_mm=None if z == -5001 else z)
+            step.pop('mode')
+        elif self.kind.currentIndex() == 5:
+            step = dict(kind='gripper_target',target=self.mode.currentData())
+        elif self.kind.currentIndex() == 3:
+            step.update(kind='joint_oscillation', target='end', mode=self.curve.currentData())
+        elif self.kind.currentIndex() == 2:
+            step = dict(kind='control_command', command=self.mode.currentData(),
+                        duration_s=self.values[0].value(), timeout_s=self.limits['timeout_s'].value())
+            if step['command'] in ('j7_sweep','flange_sweep'):
+                step['profile'] = self.curve.currentData()
+        elif self.kind.currentIndex() == 1:
             step.update(kind="pose", pose_mm_deg=[f.value() for f in self.values])
             if target == 'end' and self.use_wrist.isChecked():
                 step['wrist_deg'] = self.wrist.value()
         else:
             step.update(kind="joint_angle", value_deg=self.values[0].value())
         step['execution'] = 'with_previous' if self.execution.currentIndex() else 'after'
+        if self.kind.currentIndex() < 2 and self.roundtrip.isChecked():
+            step['reciprocating'] = {'enabled':True, 'profile':self.curve.currentData(), 'cycles':self.cycles.value()}
+            if self.period.value():
+                step['reciprocating']['period_s'] = self.period.value()
         step = catalog.validate_step(step)
         i = self.tree.currentIndex().row() if replace else len(self.steps)
         if i < 0:
@@ -333,21 +482,17 @@ class Library(QDialog):
     def draw_steps(self, selected=-1):
         self.tree.clear()
         for i, s in enumerate(self.steps):
-            verb = {
-                "set": "变更为",
-                "increase": "增加",
-                "decrease": "减少",
-                "absolute": "直线移动到",
-                "relative": "相对位移",
-            }[s["mode"]]
+            verb = self.step_label(s)
             QTreeWidgetItem(
                 self.tree,
                 [
                     str(i + 1),
-                    self.display("末端") if s["target"] == "end" else s["target"],
+                    self.step_object(s),
                     self.display(verb),
                     f"{s['value_deg']:g}°" if s['kind'] == 'joint_angle'
-                    else ', '.join(f'{v:g}' for v in s['pose_mm_deg']),
+                    else f"{s['low_deg']:g}° ~ {s['high_deg']:g}°" if s['kind'] == 'sweep'
+                    else ('未设置' if s.get('height_mm') is None else f"{s['height_mm']:g} mm") if s['kind'] == 'height_parameter'
+                    else f"{s['duration_s']:g} s" if 'duration_s' in s else ', '.join(f'{v:g}' for v in s.get('pose_mm_deg', [])),
                     self.display('同时' if s.get('execution') == 'with_previous' else '之后'),
                     f"{s['wrist_deg']:g}°" if s.get('wrist_deg') is not None else '',
                 ],
@@ -362,12 +507,31 @@ class Library(QDialog):
         self.execution.setCurrentIndex(int(s.get('execution') == 'with_previous'))
         self.use_wrist.setChecked(s.get('wrist_deg') is not None)
         self.wrist.setValue(s.get('wrist_deg') or 0)
-        self.kind.setCurrentIndex(int(s["kind"] == "pose"))
-        self.target.setCurrentIndex(self.target.findData(s["target"]))
-        self.mode.setCurrentIndex(self.mode.findData(s["mode"]))
-        for f, v in zip(self.values, s.get("pose_mm_deg", [s.get("value_deg")])):
+        self.kind.setCurrentIndex(('joint_angle','pose','control_command','joint_oscillation','height_parameter','gripper_target','sweep').index(s['kind']))
+        if s['kind'] in ('joint_oscillation', 'gripper_target'):
+            self.target.setCurrentIndex(0)
+        else:
+            self.target.setCurrentIndex(self.target.findData(s.get('target')))
+        self.mode.setCurrentIndex(max(0, self.mode.findData(s.get('command',s.get('mode')))))
+        config = s.get('reciprocating') or {}
+        oscillating = s['kind'] in ('joint_oscillation','sweep')
+        self.cycles.setValue(0 if oscillating else config.get('cycles', 1))
+        self.period.setValue(config.get('period_s', 0))
+        self.roundtrip.setChecked(oscillating or config.get('enabled', False))
+        profile = config.get('profile', s.get('profile', s.get('mode') if oscillating else 'sine'))
+        if profile == 'harmonic':
+            profile = 'sine'
+        self.curve.setCurrentIndex(max(0,self.curve.findData(profile)))
+        for f, v in zip(self.values, s.get("pose_mm_deg", [s.get('duration_s',s.get("value_deg",1))])):
             f.setValue(v)
-        for (key, field), default in zip(self.limits.items(), (20, 10, 60)):
+        if s['kind'] == 'sweep':
+            self.values[0].setValue(s['low_deg'])
+            self.values[1].setValue(s['high_deg'])
+        elif s['kind'] == 'height_parameter':
+            self.values[0].setValue(-5001 if s.get('height_mm') is None else s['height_mm'])
+        elif s['kind'] == 'gripper_target':
+            self.mode.setCurrentIndex(self.mode.findData(s['target']))
+        for (key, field), default in zip(self.limits.items(), (0, 0, 60)):
             field.setValue(s.get(key, default))
 
     def move(self, delta):
@@ -385,12 +549,16 @@ class Library(QDialog):
     def load_action(self, i):
         action = self.data["actions"][i] if i >= 0 else {}
         self.selected_id = action.get("id")
+        key = 'action:'+self.selected_id if self.selected_id else ''
+        self.action_field.setText(self.data.get('bridge_fields',{}).get(key,key).removeprefix('action:'))
         self.name.setText(action.get("name", ""))
         self.key.setText(action.get("key", ""))
         self.steps = copy.deepcopy(action.get("steps", []))
         if i < 0:
             self.choices.setCurrentRow(-1)
-        self.draw_steps()
+            for key in ('speed_mm_s', 'angular_speed_deg_s'):
+                self.limits[key].setValue(0)
+        self.draw_steps(0 if self.steps else -1)
 
     def draft(self):
         action = dict(
@@ -401,13 +569,76 @@ class Library(QDialog):
         )
         return catalog.validate_catalog({"schema_version": 1, "actions": [action]})["actions"][0]
 
+    def fetch(self, remote):
+        result = remote.request('get')
+        self.remote, self.revision, self.data = remote, result['revision'], result['catalog']
+        self.reload(0 if self.data['actions'] else -1)
+
+    def persist(self, candidate, op, **kwargs):
+        if self.remote is not None:
+            result = self.remote.request(op, revision=self.revision, **kwargs)
+            self.revision, self.data = result['revision'], result['catalog']
+        elif self.path is not None:
+            if catalog.load(self.path) != self.data:
+                raise ValueError('动作库已被其他窗口修改，请重新打开后编辑')
+            catalog.save(candidate, self.path)
+            self.data = candidate
+        else:
+            raise ValueError('未连接机械臂动作库')
+
     def save_action(self):
         action = self.draft()
         actions = [a for a in self.data["actions"] if a["id"] != action["id"]] + [action]
         candidate = dict(self.data, actions=actions)
-        catalog.save(candidate, self.path)
-        self.data = candidate
+        internal = 'action:'+action['id']
+        suffix = self.action_field.text().strip() or action['id']
+        aliases = dict(candidate.get('bridge_fields',{}))
+        if internal == 'action:'+suffix:
+            aliases.pop(internal,None)
+        else:
+            aliases[internal] = 'action:'+suffix
+        if aliases or 'bridge_fields' in candidate:
+            candidate['bridge_fields'] = aliases
+        self.persist(candidate, 'put', action=action, alias=aliases.get(internal))
         self.reload(len(actions) - 1)
+
+    def edit_bridge_fields(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle('管理 control: 字段')
+        layout = QVBoxLayout(dlg)
+        choices = RoundedComboBox()
+        names = catalog.bridge_field_names(self.data)
+        labels = {'control:'+k:v[0] for k,v in catalog.CONTROL_COMMAND_LABELS.items()}
+        for key, published in names.items():
+            if key in labels:
+                choices.addItem(f'{published} · {labels[key]}',key)
+        layout.addWidget(choices)
+        row = QHBoxLayout()
+        layout.addLayout(row)
+        prefix, suffix = QLabel(), QLineEdit()
+        row.addWidget(prefix)
+        row.addWidget(suffix)
+        def select():
+            key = choices.currentData()
+            namespace, name = names[key].split(':',1)
+            prefix.setText(namespace+':')
+            suffix.setText(name)
+        choices.currentIndexChanged.connect(select)
+        select()
+        def save():
+            self.save_bridge_field(choices.currentData(),prefix.text()+suffix.text().strip())
+            dlg.accept()
+        self.button(layout,'保存字段',save)
+        dlg.exec()
+
+    def save_bridge_field(self, key, name):
+        aliases = dict(self.data.get('bridge_fields',{}))
+        if key == name:
+            aliases.pop(key,None)
+        else:
+            aliases[key] = name
+        candidate = dict(self.data,bridge_fields=aliases)
+        self.persist(candidate, 'alias', key=key, alias=name)
 
     def delete_action(self):
         if (
@@ -418,8 +649,9 @@ class Library(QDialog):
             candidate = dict(
                 self.data, actions=[a for a in self.data["actions"] if a["id"] != self.selected_id]
             )
-            catalog.save(candidate, self.path)
-            self.data = candidate
+            if 'bridge_fields' in candidate:
+                candidate['bridge_fields'] = {k:v for k,v in candidate['bridge_fields'].items() if k != 'action:'+self.selected_id}
+            self.persist(candidate, 'delete', key=self.selected_id)
             self.reload(-1)
 
     def reload(self, index):
@@ -437,39 +669,79 @@ class KeyGroups(QWidget):
     """Read-only indicators for the configured keyboard signals."""
     def __init__(self, mapping, english=False):
         super().__init__()
-        layout=QVBoxLayout(self)
+        QVBoxLayout(self).setContentsMargins(0,0,0,0)
+        self.set_scheme(mapping, english)
+
+    def set_scheme(self, mapping, english=False, *, mode=0, hidden=False, orientation=None, bridge=False):
+        if self.layout().count():
+            old = self.layout().takeAt(0).widget()
+            old.hide()
+            old.deleteLater()
+        body = QWidget()
+        self.layout().addWidget(body)
+        layout = QVBoxLayout(body)
         layout.setContentsMargins(0,0,0,0)
         self.keys={}
         self.labels = []
         self.active=frozenset()
         self.setStyleSheet('QLabel[keycap="true"] {background:#f0f8f8;color:#167d8d;border-radius:4px;font-weight:bold;} QLabel[held="true"] {background:#167d8d;color:white;}')
         symbols={'Up':'↑','Down':'↓','Left':'←','Right':'→'}
-        for zh,en,rows in [
+        sections = [
             ('平移','Translation',[('w','s','前进 / 后退','Forward / backward'),('a','d','向左 / 向右','Left / right'),('Up','Down','上升 / 下降','Ascend / descend')]),
             ('姿态','Orientation',[('Left','Right','偏航向左 / 向右','Yaw left / right'),('q','e','俯仰向上 / 向下','Pitch up / down')]),
             ('夹爪','Gripper',[('r','t','夹爪张开 / 合拢','Gripper open / close')]),
             ('腕部','Wrist',[('f','g','J7 逆转 / 顺转','J7 CCW / CW')]),
-        ]:
+        ]
+        if hidden:
+            sections = [('点动', 'Jog', [('Left','Right','减小 / 增大（夹爪：张开 / 合拢）','Decrease / increase (gripper: open / close)')])]
+        elif mode in (1, 2):
+            entries = TOOL_HINTS if mode == 1 else THIRD_HINTS
+            reverse = {symbol: key for key, symbol in symbols.items()}
+            rows = []
+            for i, (keys, zh, en) in enumerate(entries):
+                names = [reverse.get(k, k.lower()) for k in keys.split(' / ') if k]
+                first, second = (names + [None, None])[:2]
+                rows.append((first, second, zh, en))
+            sections = ([('工具控制', 'Tool control', rows)] if mode == 1 else
+                        [('位置模式', 'Position', rows[:2]), ('姿态模式', 'Orientation', rows[2:4]),
+                         ('模式与夹爪', 'Mode and gripper', rows[4:])])
+        for zh,en,rows in sections:
+            selected = mode != 2 or en not in ('Position', 'Orientation') or (en == 'Orientation') == bool(orientation)
+            section = layout
+            if mode == 2 and en in ('Position', 'Orientation'):
+                frame = QFrame()
+                frame.setObjectName('modeSection')
+                color = '#167d8d' if selected else 'transparent'
+                frame.setStyleSheet(f'QFrame#modeSection {{border:2px solid {color};border-radius:7px;}}')
+                layout.addWidget(frame)
+                section = QVBoxLayout(frame)
+                section.setContentsMargins(10, 7, 10, 7)
             heading=QLabel(en if english else zh)
             self.labels.append((heading, zh, en))
             heading.setStyleSheet('color:#104b53;font-weight:bold;')
-            layout.addWidget(heading)
+            section.addWidget(heading)
             for first,second,title,translation in rows:
-                row=QHBoxLayout();layout.addLayout(row)
+                row=QHBoxLayout();section.addLayout(row)
                 for key in (first,second):
+                    if key is None:
+                        row.addSpacing(32)
+                        continue
                     cap=QLabel(symbols.get(key,key.upper()))
                     cap.setFixedSize(32,22)
                     cap.setAlignment(Qt.AlignmentFlag.AlignCenter)
                     cap.setProperty('keycap',True)
                     cap.setProperty('held',False)
-                    if key in mapping:
-                        signal=mapping[key]['signal']
+                    if key in mapping and selected:
+                        spec = mapping[key]
+                        signal = spec['signal'] if isinstance(spec, dict) else spec
                         self.keys.setdefault(signal,[]).append(cap)
                         cap.setToolTip(signal)
                     else:
                         cap.setEnabled(False)
                     row.addWidget(cap)
                 label = QLabel(translation if english else title)
+                label.setEnabled(selected)
+                label.setWordWrap(True)
                 row.addWidget(label, 1)
                 self.labels.append((label, title, translation))
 
@@ -523,11 +795,19 @@ def run(args, config, outlet):
     recovery_epoch = None
     prompted = None
     source = args._source_id
-    telemetry = TelemetrySource(config["stream_name"], source, args.task)
-    workspace = WorkspaceSource(config["stream_name"], source, args.task)
+    direct = protocol in ('MTLS', 'SMBRIDGE')
+    source_options = {'discover': False} if direct else {}
+    telemetry = TelemetrySource(config["stream_name"], source, args.task, **source_options)
+    workspace = WorkspaceSource(config["stream_name"], source, args.task, **source_options)
+    if direct:
+        from .tls_feedback import PanelFeedback
+        feedback = PanelFeedback(telemetry, workspace, source, args.task)
+        if protocol == 'MTLS':
+            outlet.feedback = feedback
     switch_row = QHBoxLayout()
     window.body.addLayout(switch_row)
     wave = QPushButton()
+    wave.setFocusPolicy(Qt.FocusPolicy.NoFocus)
     wave.setFixedSize(48,48)
     wave.setAccessibleName("全关节正余弦往返")
     switch_row.addWidget(wave)
@@ -552,7 +832,9 @@ def run(args, config, outlet):
     window.body.addLayout(row)
     left = group(row, "末端安全间隙")
     right_box = group(row, "键盘操作")
-    key_scroll = QScrollArea()
+    mode = ModeButton(english=args.lang != 'ch')
+    right_box.addLayout(mode.header_row())
+    key_scroll = PassiveScrollArea()
     key_scroll.setWidgetResizable(True)
     key_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     key_body = QWidget()
@@ -578,6 +860,9 @@ def run(args, config, outlet):
     gap.setSingleStep(0.1)
     gap.setValue(20)
     gap.setSuffix(" mm")
+    gap.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+    gap.lineEdit().setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+    gap.lineEdit().returnPressed.connect(window.setFocus)
     caption_label(left, "边界间隙 / Clearance (mm)", "Boundary clearance (mm)")
     gap_row = QHBoxLayout()
     left.addLayout(gap_row)
@@ -591,32 +876,17 @@ def run(args, config, outlet):
     gap_row.addWidget(gap)
     key_groups=KeyGroups(config['mappings'],args.lang!='ch')
     right.addWidget(key_groups)
-    mode = RoundedComboBox()
-    for names in CONTROL_MODE_NAMES:
-        mode.addItem(tr(*names))
-    mode.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-    right.insertWidget(0,mode)
     joint_picker = RoundedComboBox()
     joint_picker.setFocusPolicy(Qt.FocusPolicy.NoFocus)
     for name in [f"J{i}" for i in range(1, 8)] + ['夹爪']:
         joint_picker.addItem(name, name)
-    hidden_button = QPushButton()
     right.insertWidget(1, joint_picker)
-    right.insertWidget(2, hidden_button)
-    hints = QLabel()
-    hints.setWordWrap(True)
-    right.addWidget(hints)
-    speed = QSlider(Qt.Orientation.Horizontal)
-    speed.setRange(0, 100)
-    speed.setValue(20)
-    speed.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-    percent = QLabel()
+    from ..manual_rates import ManualRates
+    speeds = ManualRates(args.lang != 'ch')
     transport = RoundedComboBox()
+    transport.setFocusPolicy(Qt.FocusPolicy.NoFocus)
     transport.addItems(["SDK", "RS485"])
-    follow = RoundedComboBox(); follow.addItems(['MoveJ Follow','CANFD Low Follow'])
-    caption_label(right, "夹爪速度上限 8000/s", "Maximum gripper speed: 8000/s")
-    right.addWidget(percent)
-    right.addWidget(speed)
+    follow = RoundedComboBox(); follow.addItems(['MoveJ Follow','CANFD Low Follow']); follow.setFocusPolicy(Qt.FocusPolicy.NoFocus)
     shell = window.centralWidget().layout()
     footer = group(shell, "")
     footer.parentWidget().setMinimumHeight(154)
@@ -628,6 +898,7 @@ def run(args, config, outlet):
     panel.addLayout(publisher, 1)
     publisher.addWidget(window.status)
     caption_label(publisher, f"BCI Arm Control · {protocol} 发布端", f"BCI Arm Control · {protocol} publisher")
+    panel.addWidget(speeds, 1)
     channel = QVBoxLayout()
     channel.setAlignment(Qt.AlignmentFlag.AlignVCenter)
     panel.addLayout(channel)
@@ -655,6 +926,8 @@ def run(args, config, outlet):
     alarm_stamp = 0.0
     last_workspace = object()
     held = set()
+    spatial_keys = {}
+    spatial_axes = (('Left', 'Right'), ('Down', 'Up'))
     blocked_mode_keys = set()
     last_chart = 0.0
     motion_epoch = None
@@ -663,7 +936,8 @@ def run(args, config, outlet):
     def send(packet):
         nonlocal sequence, send_error
         packet.update(
-            task=args.task, source_id=source, sequence=sequence, speed_percent=speed.value()
+            task=args.task, source_id=source, sequence=sequence, manual_rates=speeds.values(),
+            speed_percent=min(100, speeds.values()[0]) if any(speeds.values()[:2]) else 0
         )
         sequence += 1
         packet['fence_revision'] = fence_rev
@@ -679,7 +953,7 @@ def run(args, config, outlet):
             return
         if epoch != motion_epoch and (packet.get('phase') == 'stop' or name == 'control_session'):
             packet['active'] = [s for s in packet['active'] if s == 'atomic']
-        if name != 'control_session' and packet.get('phase') != 'stop' and packet.get('command') != 'cancel':
+        if name != 'control_session' and packet.get('phase') != 'stop' and packet.get('command') not in ('cancel', 'catalog'):
             bound = (runner.authority_epoch if name == 'atomic' else recovery_epoch
                      if name in ('ik_recovery', 'fence_return') else motion_epoch)
             if epoch != bound:
@@ -701,7 +975,7 @@ def run(args, config, outlet):
             return
         send_error = ''
         if 'active' in packet:
-            trace_window.sample(state.active,time())
+            trace_window.sample(packet['active'],time())
 
     def publish(event):
         send(
@@ -737,6 +1011,7 @@ def run(args, config, outlet):
 
     def stop(reason):
         nonlocal r_pressed, recovery_request
+        spatial_keys.clear()
         stop_hidden()
         if recovery_request:
             signal, stage, token = recovery_request
@@ -763,29 +1038,24 @@ def run(args, config, outlet):
             blocked_mode_keys.add(hidden_joint[1])
         stop(reason)
 
-    def change_mode(index):
+    def change_mode():
         nonlocal orientation, hidden_mode
         stop_for_mode_change('控制模式切换')
         orientation = False
-        hidden_mode = False
-        state.mapping = (config['mappings'], TOOL_MAPPING, THIRD_POSITION_MAPPING)[index]
+        hidden_mode = mode.hidden_controls
+        state.mapping = (config['mappings'], TOOL_MAPPING, THIRD_POSITION_MAPPING)[mode.index]
         refresh_hints()
+        window.setFocus()
 
     def refresh_hints():
-        index = mode.currentIndex()
-        key_groups.setVisible(index == 0)
+        index = mode.index
         joint_picker.setVisible(hidden_mode)
         joint_picker.setItemText(7, tr('夹爪', 'Gripper'))
-        rows = ([], TOOL_HINTS, THIRD_HINTS)[index]
-        hidden_button.setText(tr('隐藏关节点动：开' if hidden_mode else '隐藏关节点动：关', 'Hidden joint: On' if hidden_mode else 'Hidden joint: Off'))
-        hints.setText('\n'.join(f'{key}  {tr(zh,en)}' for key,zh,en in rows) +
-                      ('\n' + (tr('姿态','Orientation') if orientation else tr('位置','Position')) if index == 2 else ''))
-
-    def toggle_hidden():
-        nonlocal hidden_mode
-        stop_for_mode_change("hidden joint mode switch")
-        hidden_mode = not hidden_mode
-        refresh_hints()
+        selected = joint_picker.currentData()
+        mapping = ({'Left': f'joint_hidden_{selected}_dec', 'Right': f'joint_hidden_{selected}_inc'}
+                   if hidden_mode else state.mapping)
+        key_groups.set_scheme(mapping, mode.english, mode=index, hidden=hidden_mode, orientation=orientation)
+        key_groups.update_active(state.active)
 
     hidden_timer = QTimer(window)
     hidden_timer.setInterval(80)
@@ -817,10 +1087,9 @@ def run(args, config, outlet):
 
     hidden_timer.timeout.connect(hidden_repeat)
     joint_picker.currentIndexChanged.connect(lambda _: stop_hidden())
+    joint_picker.currentIndexChanged.connect(lambda _: refresh_hints())
 
-    hidden_button.clicked.connect(toggle_hidden)
-
-    mode.currentIndexChanged.connect(change_mode)
+    mode.changed.connect(change_mode)
 
     def release_manual(gripper=False, except_signal=None):
         for key, spec in state.mapping.items():
@@ -837,17 +1106,39 @@ def run(args, config, outlet):
             raise ValueError(tr('恢复中','Recovery in progress'))
         if not fence_ready():
             raise ValueError(tr('等待有效围栏确认','Waiting for fence acknowledgement'))
-        if switching or blocked or not speed.value() or runner.active:
+        if switching or blocked or not all(speeds.values()[:2]) or runner.active:
             raise ValueError("控制通道、报警、速度或流程状态不允许启动")
         if (telemetry.control_status or {}).get('status') == 'waiting':
             raise ValueError(tr('接收端未就绪','Receiver not ready'))
         release_manual()
-        runner.start(action) if action else runner.start_oscillation()
+        runner.start_saved('joint-oscillation' if action is None else action['id'])
 
-    library = Library(window, start, runner, telemetry)
+    library = Library(window, start, runner, telemetry, rates=speeds)
     library_button = QPushButton("动作库")
+    library_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
     window.header.addWidget(library_button)
-    library_button.clicked.connect(library.show)
+    def send_library(raw):
+        connected = (getattr(outlet, 'sock', None) is not None if protocol == 'MTLS' else
+                     protocol == 'SMBRIDGE' and outlet.source and not outlet.source.regression)
+        if not connected or state.active or runner.active or recovery_request:
+            raise ValueError('请连接机械臂运动通道并释放控制输入')
+        send(dict(signal='atomic', protocol_version=1, command='catalog', phase='update',
+                  request_id=json.loads(raw)['id'], primitive=dict(kind='catalog', target=raw),
+                  active=[], timestamp=time()))
+        if send_error:
+            raise ValueError(send_error)
+
+    def open_library():
+        from ..actions.remote import RemoteCatalog
+        try:
+            if not direct:
+                raise ValueError('动作库编辑需要已连接的 mTLS 运动通道')
+            library.fetch(RemoteCatalog(send_library, feedback.catalog_replies))
+        except (ValueError, OSError, KeyError) as exc:
+            QMessageBox.warning(window, '机械臂动作库', str(exc))
+            return
+        library.show()
+    library_button.clicked.connect(open_library)
 
     def apply_fence(draft):
         nonlocal scene, fence_rev
@@ -862,10 +1153,11 @@ def run(args, config, outlet):
         FenceEditor(window, scene, apply_fence, telemetry, language, workspace).exec()
 
     fence_button = QPushButton()
+    fence_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
     window.header.addWidget(fence_button)
     fence_button.clicked.connect(edit_fence)
 
-    recover = QPushButton(tr('恢复…','Recovery…')); channel.addWidget(recover)
+    recover = QPushButton(tr('恢复…','Recovery…')); recover.setFocusPolicy(Qt.FocusPolicy.NoFocus); channel.addWidget(recover)
     def recovery_candidate():
         rec = getattr(telemetry, 'recovery_status', None) or {}
         ack = getattr(telemetry, 'fence_status', None) or {}
@@ -924,10 +1216,49 @@ def run(args, config, outlet):
         draw()
         session("update")
 
-    speed.valueChanged.connect(adjust)
+    speeds.changed.connect(adjust)
     gap.valueChanged.connect(adjust)
     trace_window = Traces(window, telemetry, [v['signal'] for m in (config['mappings'], TOOL_MAPPING) for v in m.values()], 'zh' if args.lang == 'ch' else 'en')
     mtls_button = None
+    if protocol == 'SMBRIDGE':
+        from ..qt_manual_source import SourceTLSPanel, publication_status
+        dialog = QDialog(window)
+        dialog.setWindowTitle('SMbridge TLS')
+        form = QVBoxLayout(dialog)
+        host_panel = SourceTLSPanel(args)
+        form.addWidget(host_panel)
+        tls_status = QLabel(publication_status(None))
+        form.addWidget(tls_status)
+        publish_button = QPushButton('发布到 SMbridge')
+        form.addWidget(publish_button)
+
+        def toggle_source():
+            if outlet.source is None:
+                try:
+                    options = {'labels': ('dx','dy')} if host_panel.output_mode.currentData() else {}
+                    spatial_keys.clear()
+                    outlet.source = host_panel.start(source, keyboard=True, feedback=feedback, **options)
+                except (ValueError, OSError) as error:
+                    QMessageBox.warning(dialog, 'TLS', str(error))
+            else:
+                stop('停止发布')
+                session('stop')
+                outlet.close()
+            host_panel.set_running(outlet.source is not None)
+            publish_button.setText('停止发布' if outlet.source else '发布到 SMbridge')
+
+        publish_button.clicked.connect(toggle_source)
+        tls_timer = QTimer(dialog)
+        tls_status.setWordWrap(True)
+        def refresh_tls_status():
+            error = outlet.source.tls_error if outlet.source else ''
+            tls_status.setText(publication_status(outlet.source) + ('\n' + error if error else ''))
+        tls_timer.timeout.connect(refresh_tls_status)
+        tls_timer.start(200)
+        mtls_button = QPushButton()
+        mtls_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        window.header.addWidget(mtls_button)
+        mtls_button.clicked.connect(dialog.show)
     if protocol == 'MTLS':
         mtls_button = QPushButton()
         mtls_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -956,6 +1287,7 @@ def run(args, config, outlet):
         mtls_button.clicked.connect(open_mtls)
 
     trace_button = QPushButton('实时曲线 ↗')
+    trace_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
     window.header.addWidget(trace_button)
     trace_button.clicked.connect(trace_window.show)
     toggle_language = QPushButton()
@@ -967,9 +1299,8 @@ def run(args, config, outlet):
     language.add_listener(library.set_language)
 
     def translate(selected):
-        fence_button.setText(tr('三维围栏','3D fence'))
-        for i,names in enumerate(CONTROL_MODE_NAMES):
-            mode.setItemText(i,tr(*names))
+        fence_button.setText(tr('电子围栏','Electronic fence'))
+        mode.set_language(selected == 'en')
         refresh_hints()
         draw()
         title = tr('RM75 键盘控制器', 'RM75 Keyboard Controller')
@@ -981,7 +1312,6 @@ def run(args, config, outlet):
         if mtls_button is not None:
             mtls_button.setText(tr('mTLS 设置', 'mTLS settings'))
         left.parentWidget().setTitle(tr('末端安全间隙', 'End-effector clearance'))
-        right_box.parentWidget().setTitle(tr('键盘操作', 'Keyboard controls'))
         switch_state(wave.property('motionState'), force=True)
 
     language.add_listener(translate)
@@ -1005,6 +1335,10 @@ def run(args, config, outlet):
         if k == "space":
             stop("操作员取消")
             return
+        if protocol == 'SMBRIDGE' and outlet.source and outlet.source.regression:
+            if k in {key for pair in spatial_axes for key in pair}:
+                spatial_keys[e.keycode] = k
+            return
         if recovery_request:
             stop("manual input cancels recovery")
             return
@@ -1027,11 +1361,13 @@ def run(args, config, outlet):
             return
         if hidden_joint:
             stop_hidden()
+        if hidden_mode:
+            return
         if blocked or switching or e.keycode in held or not fence_ready():
             return
         if reader and e.keycode not in reader.down():
             return
-        allowed, bindings, release_previous = manual_key_policy(mode.currentIndex(), k, state.mapping, state.active)
+        allowed, bindings, release_previous = manual_key_policy(mode.index, k, state.mapping, state.active)
         if not allowed:
             return
         action = next((a for a in library.data["actions"] if bindings and a.get("key") == k and k), None)
@@ -1047,7 +1383,7 @@ def run(args, config, outlet):
             except ValueError as exc:
                 QMessageBox.warning(window, "动作库", str(exc))
         elif state.normalize_key(k) in state.mapping:
-            if mode.currentIndex() == 2 and k == 'r':
+            if mode.index == 2 and k == 'r':
                 r_pressed = time()
             if signal not in GRIPPER:
                 runner.cancel("手动控制接管")
@@ -1061,6 +1397,9 @@ def run(args, config, outlet):
 
     def release(e):
         nonlocal r_pressed, orientation
+        if protocol == 'SMBRIDGE' and outlet.source and outlet.source.regression:
+            spatial_keys.pop(e.keycode, None)
+            return
         if e.keycode in blocked_mode_keys:
             if not reader or e.keycode not in reader.down():
                 blocked_mode_keys.discard(e.keycode)
@@ -1069,7 +1408,7 @@ def run(args, config, outlet):
             if hidden_joint and e.keycode == hidden_joint[1]:
                 stop_hidden()
             return
-        if mode.currentIndex() == 2 and e.keysym == 'r' and r_pressed is not None:
+        if mode.index == 2 and e.keysym == 'r' and r_pressed is not None:
             if reader and e.keycode in reader.down():
                 return
             short = time() - r_pressed < 0.3
@@ -1095,9 +1434,22 @@ def run(args, config, outlet):
             publish(event)
 
     def tick():
-        nonlocal switching, blocked, alarm_stamp, last_alive, last_workspace, last_chart
+        nonlocal switching, blocked, alarm_stamp, last_alive, last_workspace, last_chart, send_error
         nonlocal recovery_deadline, prompted, observed_epoch
         now = time()
+        if protocol == 'SMBRIDGE' and outlet.source and outlet.source.regression:
+            from ..spatial_input import digital_velocity
+            down = reader.down() if reader else spatial_keys.keys()
+            dx, dy = digital_velocity({k for code,k in spatial_keys.items() if code in down}, spatial_axes)
+            outlet.source.update_fields(dict(dx=dx, dy=dy))
+        if protocol == 'MTLS':
+            try:
+                outlet.poll_feedback()
+            except OSError as exc:
+                send_error = str(exc)
+        if direct and workspace.latest is not None and monotonic() - workspace.updated > 3:
+            workspace.latest = None
+            workspace.error = tr('工作空间已过期', 'Workspace stale')
         if observed_epoch != telemetry.authority_epoch:
             observed_epoch = telemetry.authority_epoch
             blocked, alarm_stamp, prompted = False, 0.0, None
@@ -1116,7 +1468,7 @@ def run(args, config, outlet):
                 stop('恢复已停止')
         choice=recovery_candidate()
         recover.setEnabled(bool(choice and not recovery_request))
-        speed.setEnabled(not recovery_request)
+        speeds.setEnabled(not recovery_request)
         if choice and choice!=prompted and not recovery_request:
             authorize()
         if not fence_ready() and (runner.active or state.active):
@@ -1147,16 +1499,14 @@ def run(args, config, outlet):
             last_workspace = workspace_frame
             draw()
         workspace_status.setText(workspace.error)
-        percent.setText(
-            f"{tr('速度', 'Speed')} {speed.value()}% · {speed.value()} mm/s · {speed.value() * 0.005:.3f} rad/s"
-        )
+        speeds.refresh_limits(telemetry.control_status)
         if now - last_alive >= 0.5:
             session("alive")
             last_alive = now
         if guard:
             guard.reconcile()
             held.intersection_update(reader.down())
-        if runner.oscillating and not speed.value():
+        if runner.oscillating and not all(speeds.values()[:2]):
             runner.cancel("速度为0")
         runner.tick()
         result = telemetry.atomic_snapshot(runner.request_id) if runner.oscillating else None
@@ -1185,6 +1535,8 @@ def run(args, config, outlet):
             reader.close()
         workspace.close()
         telemetry.close()
+        if direct:
+            outlet.close()
         app.quit()
 
     window.on_press = press
@@ -1201,4 +1553,5 @@ def run(args, config, outlet):
     session("start")
     timer.start(max(1, int(args.interval * 1000)))
     window.show()
+    window.setFocus()
     app.exec()

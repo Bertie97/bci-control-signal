@@ -34,6 +34,7 @@ TEXT = {
     "往返运动已停止：超出关节限位余量": "oscillation joint limit margin violated",
 
     "动作库": "Action library",
+    "夹爪": "Gripper",
     "机械臂 · 动作库": "Arm · Action library",
     "停止 / 取消流程 (Esc)": "Stop / Cancel (Esc)",
     "执行当前流程": "Run workflow",
@@ -61,6 +62,8 @@ TEXT = {
     "直线移动到": "Move linearly to",
     "相对位移": "Relative move",
     "末端": "End effector",
+    "机械臂整体": "Whole arm",
+    "运行速度上限": "Runtime speed limits",
     "角度 °": "Angle °",
     "获取当前": "Get current",
     "重置": "Reset",

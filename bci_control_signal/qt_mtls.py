@@ -1,6 +1,7 @@
 """Reusable Qt widgets for peripheral downstream mTLS configuration."""
 
 from pathlib import Path
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
@@ -10,6 +11,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSpinBox,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -40,9 +42,13 @@ class DownstreamMTLSFields:
         key_path: Path | None = None,
         cert_path: Path | None = None,
         ca_path: Path | None = None,
+        probe=None,
+        resize_on_change: bool = True,
     ) -> None:
         self.dialog = dialog
         self.en = en
+        self.probe = probe
+        self.resize_on_change = resize_on_change
         t = lambda zh, eng: eng if en else zh
 
         local = ensure_local_pairing()
@@ -52,7 +58,12 @@ class DownstreamMTLSFields:
             "ca_path": ca_path or local["ca_path"],
         }
 
-        summary_row = QWidget(dialog)
+        summary_container = QWidget(dialog)
+        summary_vbox = QVBoxLayout(summary_container)
+        summary_vbox.setContentsMargins(0, 0, 0, 0)
+        summary_vbox.setSpacing(4)
+
+        summary_row = QWidget(summary_container)
         summary_layout = QHBoxLayout(summary_row)
         summary_layout.setContentsMargins(0, 0, 0, 0)
         summary_layout.setSpacing(6)
@@ -75,7 +86,17 @@ class DownstreamMTLSFields:
         self.advanced_toggle.setCheckable(True)
         self.advanced_toggle.setChecked(False)
         summary_layout.addWidget(self.advanced_toggle)
-        form.addRow(t("下游连接", "Downstream"), summary_row)
+        summary_vbox.addWidget(summary_row)
+
+        self.error_label = QLabel(summary_container)
+        self.error_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.error_label.setWordWrap(True)
+        self.error_label.setStyleSheet("color: #c24141; font-size: 11px;")
+        self.error_label.setVisible(False)
+        summary_vbox.addWidget(self.error_label)
+
+        self.summary_container = summary_container
+        form.addRow(t("下游连接", "Downstream"), summary_container)
 
         self.advanced_box = QWidget(dialog)
         adv_form = QFormLayout(self.advanced_box)
@@ -138,7 +159,8 @@ class DownstreamMTLSFields:
             self.advanced_toggle.setText(
                 t("高级配置 ▾", "Advanced ▾") if checked else t("高级配置 ▸", "Advanced ▸")
             )
-            dialog.adjustSize()
+            if self.resize_on_change:
+                dialog.adjustSize()
 
         self.advanced_toggle.toggled.connect(toggle_advanced)
 
@@ -162,9 +184,22 @@ class DownstreamMTLSFields:
             )
 
         reset_btn.clicked.connect(reset_local_certs)
+        self.retry = QTimer(dialog)
+        self.retry.setSingleShot(True)
+        self.retry.setInterval(1000)
+        self.retry.timeout.connect(self._retry_probe)
         self.refresh_connection_status()
 
+    def _retry_probe(self):
+        if self.dialog.isVisible():
+            self._check()
+
     def refresh_connection_status(self) -> bool:
+        self.retries_left = 10
+        return self._check()
+
+    def _check(self) -> bool:
+        self.retry.stop()
         t = lambda zh, eng: eng if self.en else zh
         h = self.host.text().strip() or "127.0.0.1"
         p = self.port.value()
@@ -179,7 +214,16 @@ class DownstreamMTLSFields:
             key_path=self.paths["key_path"],
             password=self.password.text(),
         )
-        ok, err = probe_peripheral_mtls(cfg, timeout=0.15)
+        ok, err = (self.probe or probe_peripheral_mtls)(cfg, timeout=0.15)
+        if isinstance(err, ConnectionRefusedError):
+            detail = t('TCP 连接被拒绝，尚未进行证书认证。请确认接收端已启动且监听此地址和端口。',
+                       'TCP connection refused before certificate authentication. Check that the receiver is listening at this address and port.')
+            self._set_indicator(False, h, p, detail)
+            self.status_label.setText(t(f'下游不可达 ({h}:{p})', f'Downstream unreachable ({h}:{p})'))
+            if self.retries_left:
+                self.retries_left -= 1
+                self.retry.start()
+            return False
         self._set_indicator(ok, h, p, err)
         return ok
 
@@ -189,15 +233,24 @@ class DownstreamMTLSFields:
         self.indicator.setStyleSheet(f"color: {color}; font-size: 14px;")
         if connected:
             self.status_label.setText(
-                t(f"已自动连接 ({host}:{port})", f"Connected ({host}:{port})")
+                t(f"证书认证成功 ({host}:{port})", f"Certificate authenticated ({host}:{port})")
             )
             self.status_label.setToolTip(t("下游 mTLS 握手成功", "Downstream mTLS handshake succeeded"))
+            self.error_label.clear()
+            self.error_label.setVisible(False)
         else:
             self.status_label.setText(
-                t(f"未连接 ({host}:{port})", f"Disconnected ({host}:{port})")
+                t(f"证书认证失败 ({host}:{port})", f"Certificate auth failed ({host}:{port})")
             )
             if detail:
                 self.status_label.setToolTip(detail)
+                self.error_label.setText(t(f"报错原因：{detail}", f"Error: {detail}"))
+                self.error_label.setVisible(True)
+            else:
+                self.error_label.clear()
+                self.error_label.setVisible(False)
+        if self.resize_on_change:
+            self.dialog.adjustSize()
 
     def validate_and_build(self) -> PeripheralMTLSConfig:
         t = lambda zh, eng: eng if self.en else zh

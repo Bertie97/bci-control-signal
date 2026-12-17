@@ -12,8 +12,8 @@ TOOL_HINTS = [
     ('W / S', '沿法兰前进 / 回撤', 'Along flange: forward / back'),
     ('A / D', '绕 J6 竖轴左摆 / 右摆', 'Swing left / right about J6'),
     ('↑ / ↓', '升降并同步伏仰', 'Rise/fall with pitch coupling'),
-    ('→', '俯仰往返 −15°～90°', 'Pitch sweep −15° to 90°'),
-    ('←', 'J7 以当前角度为基准 ±45° 往返', 'J7 sweep ±45° around the current angle'),
+    ('→', '俯仰往返 −60°～+15°', 'Pitch sweep −60° to +15°'),
+    ('←', 'J7 相对起始角 −90°～+15° 往返', 'J7 sweep −90° to +15° from start'),
     ('R', '张开后合拢（最高8000/s）', 'Open then close (max 8000/s)'),
     ('', '松键停止，再按重新起摆', 'Release stops; press restarts'),
 ]

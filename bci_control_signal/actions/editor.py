@@ -466,7 +466,10 @@ class ActionEditor:
 
     def execute(self):
         try:
-            self.start_action(self.draft())
+            action = self.draft()
+            if action not in self.data['actions']:
+                raise ValueError('请先保存动作，再执行')
+            self.start_action(action)
         except ValueError as exc:
             self.error(exc)
 

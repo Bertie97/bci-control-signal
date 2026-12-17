@@ -48,6 +48,13 @@ def test_parse_joystick_line_formats():
     assert parse_joystick_line("not_a_frame") is None
 
 
+def test_zero_deadzone_keeps_center_idle_and_accepts_tiny_input():
+    mapper = JoystickMapper(deadzone=0)
+    for x, y, action, keys in [(0, 0, 'IDLE', ()), (.001, 0, 'D', ('d',)), (0, -.001, 'S', ('s',))]:
+        cmd = mapper.map_sample(JoystickSample(x, y, False))
+        assert (cmd.primary_action, cmd.active_keys) == (action, keys)
+
+
 def test_joystick_mapper_wsad_r_and_axis_inversion():
     mapper = JoystickMapper(deadzone=0.25)
 
@@ -117,6 +124,16 @@ def test_arm_tls_config_validation(tmp_path: Path):
     assert complete.is_complete() is True
 
 
+def test_action_readout_combination_and_release():
+    from bci_control_signal.joystick.qt_gui import _action_readout
+
+    mapper = JoystickMapper()
+    combo = mapper.map_sample(JoystickSample(-1, 1, True))
+    assert _action_readout(combo.active_keys) == "当前动作：click + up + left（R + W + A）"
+    released = mapper.map_sample(JoystickSample(0, 0, False))
+    assert _action_readout(released.active_keys) == "当前动作：idle"
+
+
 def test_joystick_radar_widget_renders(monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
@@ -130,7 +147,7 @@ def test_joystick_radar_widget_renders(monkeypatch):
         y=-0.7,
         button=True,
         deadzone=0.25,
-        primary_action="R",
+        active_keys=("r", "s", "d"),
         invert_x=True,
         invert_y=False,
     )
@@ -169,36 +186,63 @@ def test_joystick_window_selects_matching_transport(monkeypatch, tmp_path: Path)
     import bci_control_signal.joystick.qt_gui as qt_gui
 
     created = []
+    sessions = []
+
+    class DummySource:
+        control_status = None
+
+        def __init__(self, *args, **kwargs):
+            self.latest = None
+            self.error = ""
+
+        def snapshot(self):
+            return [], ""
+
+        def gripper_snapshot(self):
+            return []
+
+        def close(self):
+            pass
 
     class DummyProtobuf:
-        def __init__(self, cfg, *, task="arm_reach"):
-            created.append(("tls", cfg, task))
+        def __init__(self, cfg, *, task="arm_reach", source_id=None):
+            created.append(("tls", cfg, task, source_id))
+
+        def send_session(self, phase, **kwargs):
+            sessions.append((phase, kwargs))
 
         def close(self):
             pass
 
     class DummyPaired:
-        def __init__(self, cfg):
-            created.append(("paired", cfg, None))
+        def __init__(self, cfg, *, source_id=None):
+            created.append(("paired", cfg, None, None))
 
         def close(self):
             pass
 
+    monkeypatch.setattr(qt_gui, "TelemetrySource", DummySource)
+    monkeypatch.setattr(qt_gui, "WorkspaceSource", DummySource)
     monkeypatch.setattr(qt_gui, "ArmProtobufMTLSTransport", DummyProtobuf)
     monkeypatch.setattr(qt_gui, "ArmMTLSTransport", DummyPaired)
 
     _app = QApplication.instance() or QApplication([])
     win = qt_gui.JoystickWindow()
     win._timer.stop()
-    win._tls_paths = {
-        "arm_ca": tmp_path / "ca.crt",
-        "arm_cert": tmp_path / "client.crt",
-        "arm_key": tmp_path / "client.key",
-    }
+
+    assert win.fence_btn.text() == "三维围栏"
+    assert win.trace_btn.text() == "实时曲线 ↗"
+    initial = win.speeds.values()
+    assert initial[:2] == [50, .25]
+    assert abs(initial[2] - 5593) < 2
+    assert win.speeds.sliders[2].maximum() == 20000
 
     win.transport_combo.setCurrentIndex(win.transport_combo.findData("tls"))
     win._toggle_transport()
     assert isinstance(win._arm_transport, DummyProtobuf)
+    win.speeds.sliders[0].setValue(45)
+    assert '45 mm/s' in win.speeds.labels[0].text()
+    assert any(phase == 'update' and kw.get('manual_rates') == [45, *initial[1:]] for phase, kw in sessions)
     win._disconnect_transport()
 
     win.transport_combo.setCurrentIndex(win.transport_combo.findData("paired"))
@@ -207,4 +251,46 @@ def test_joystick_window_selects_matching_transport(monkeypatch, tmp_path: Path)
     win._disconnect_transport()
 
     assert [item[0] for item in created] == ["tls", "paired"]
-    win.close()
+    win._handle_close()
+
+
+def test_window_restores_axis_preferences(monkeypatch, tmp_path):
+    monkeypatch.setenv('QT_QPA_PLATFORM', 'offscreen')
+    from PySide6.QtCore import QSettings
+    from bci_control_signal.joystick import qt_gui as gui
+    from bci_control_signal.joystick.__main__ import build_parser
+    app = gui.application()
+    monkeypatch.setattr(gui, 'QSettings', lambda *_: QSettings(str(tmp_path/'joystick.ini'), QSettings.Format.IniFormat))
+    for first in (True, False):
+        win = gui.JoystickWindow(build_parser().parse_args([]))
+        try:
+            for box in (win.invert_x_cb, win.invert_y_cb, win.swap_xy_cb, win.active_low_cb):
+                if first:
+                    box.setChecked(True)
+                assert box.isChecked()
+            if first:
+                win.deadzone_spin.setValue(45)
+            assert win.deadzone_spin.value() == 45
+        finally:
+            win.close()
+
+
+def test_joystick_mapper_swap_xy():
+    mapper = JoystickMapper(deadzone=0.25, swap_xy=True)
+    # Raw +X (0.8, 0.0) -> swapped to +Y -> W
+    cmd_w = mapper.map_sample(JoystickSample(0.8, 0.0, False))
+    assert cmd_w.primary_action == "W"
+    assert cmd_w.x == pytest.approx(0.0)
+    assert cmd_w.y == pytest.approx(0.8)
+
+    # Raw +Y (0.0, 0.8) -> swapped to +X -> D
+    cmd_d = mapper.map_sample(JoystickSample(0.0, 0.8, False))
+    assert cmd_d.primary_action == "D"
+    assert cmd_d.x == pytest.approx(0.8)
+    assert cmd_d.y == pytest.approx(0.0)
+
+    # Swap + invert_x: Raw +Y (0.0, 0.8) -> swapped to (+X=0.8) -> inverted to -X -> A
+    mapper.invert_x = True
+    cmd_a = mapper.map_sample(JoystickSample(0.0, 0.8, False))
+    assert cmd_a.primary_action == "A"
+    assert cmd_a.x == pytest.approx(-0.8)

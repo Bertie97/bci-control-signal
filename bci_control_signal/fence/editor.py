@@ -90,7 +90,7 @@ class FenceEditor(QDialog, GraphicalEditing):
         def panel(stretch):
             frame=QFrame(); frame.setObjectName('panel'); body.addWidget(frame,stretch)
             box=QVBoxLayout(frame); box.setContentsMargins(20,20,20,20); return box
-        side=panel(7); view=panel(3)
+        side=panel(1); view=panel(2)
         self.list=ZoneSelector(); self.list.setFixedHeight(118); side.addWidget(self.list)
         row=QHBoxLayout(); side.addLayout(row)
         button(row,'左侧默认','Default left side',self.left_default)
@@ -236,7 +236,7 @@ class FenceEditor(QDialog, GraphicalEditing):
         if getattr(self, 'box_epoch', None) != epoch:
             self.last_boxes = []
         self.box_epoch = epoch
-        if ack.get('boxes') and ack.get('authority_epoch', epoch) == epoch:
+        if isinstance(ack.get('boxes'),list) and ack.get('authority_epoch', epoch) == epoch:
             self.last_boxes=copy.deepcopy(ack['boxes'])
         for row,z in enumerate(self.scene['zones']):
             zone=Zone(z)

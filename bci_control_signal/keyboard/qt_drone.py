@@ -38,6 +38,7 @@ class DroneWindow(Window):
         self.header.removeWidget(self.heading)
         self.header.insertWidget(0, self.heading)
         lang = QPushButton()
+        lang.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         lang.clicked.connect(language.toggle)
         self.header.addWidget(lang)
         task_label = QLabel()
@@ -157,8 +158,42 @@ class DroneWindow(Window):
         self.feed.setFixedWidth(180)
         column.addWidget(self.feed)
         vision.addStretch()
+        direct = getattr(args, 'communication', None) == 'smbridge'
+        if direct:
+            from PySide6.QtCharts import QChart, QChartView, QLineSeries
+            from time import monotonic
+            self.trace_start = monotonic()
+            self.fence_dialog = QDialog(self)
+            QVBoxLayout(self.fence_dialog).addWidget(left.parentWidget())
+            self.trace_dialog = QDialog(self)
+            traces = QVBoxLayout(self.trace_dialog)
+            self.charts = []
+            for names, unit in [(('h', 'tof'), 'cm'), (('pitch', 'roll', 'yaw'), '°')]:
+                chart = QChart()
+                series = {}
+                for name in names:
+                    line = QLineSeries()
+                    line.setName(name)
+                    chart.addSeries(line)
+                    series[name] = line
+                chart.createDefaultAxes()
+                chart.axes(Qt.Orientation.Horizontal)[0].setTitleText('s')
+                chart.axes(Qt.Orientation.Vertical)[0].setTitleText(unit)
+                traces.addWidget(QChartView(chart))
+                self.charts.append((chart, series))
+            self.trace_dialog.resize(640, 480)
+            fence_button, traces_button = QPushButton(), QPushButton()
+            for button, dialog in ((fence_button, self.fence_dialog), (traces_button, self.trace_dialog)):
+                button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                self.header.addWidget(button)
+                button.clicked.connect(dialog.show)
 
         def translate(selected):
+            if direct:
+                for button, dialog, zh, en in ((fence_button, self.fence_dialog, '电子围栏', 'Electronic fence'),
+                    (traces_button, self.trace_dialog, '实时曲线', 'Live traces')):
+                    button.setText(language.translate(zh, en))
+                    dialog.setWindowTitle(button.text())
             lang.setText("EN" if selected == "zh" else "中文")
             task_label.setText(language.translate('任务  ', 'Task  ') + args.task)
             title = language.translate("无人机控制台", "Drone Console")
@@ -213,6 +248,19 @@ class DroneWindow(Window):
             f"接受  {frame.fused_keyframes}  |  拒绝  {frame.rejected_keyframes}  |  冗余  {frame.skipped_keyframes}\n覆盖  {frame.coverage:.1%}"
         )
         self.feed.setStyleSheet("color:#166534;background:#ecfdf5;padding:8px;")
+
+    def record_telemetry(self, sample):
+        from time import monotonic
+        stamp = monotonic() - self.trace_start
+        for chart, series in self.charts:
+            values = []
+            for name, line in series.items():
+                line.append(stamp, getattr(sample, name))
+                while line.count() and line.at(0).x() < stamp - 30:
+                    line.removePoints(0, 1)
+                values.extend(p.y() for p in line.points())
+            chart.axes(Qt.Orientation.Horizontal)[0].setRange(max(0, stamp - 30), max(30, stamp))
+            chart.axes(Qt.Orientation.Vertical)[0].setRange(min(values)-1, max(values)+1)
 
     def set_disconnected(self, *, had_frame):
         self.feed.setText(

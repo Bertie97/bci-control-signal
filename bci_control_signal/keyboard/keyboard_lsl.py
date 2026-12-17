@@ -426,10 +426,10 @@ def load_config(task: str) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Keyboard control publisher for BCI tasks")
     parser.add_argument("--task", default="quadrotor_hover")
+    parser.add_argument('--choose-peripheral', action='store_true', help='Select the destination NODE before publishing to SMbridge')
     parser.add_argument(
         "--communication", "--control-transport", dest="communication",
-        choices=("lsl", "tcp", "tls", "mtls"), default="lsl",
-        help="control publisher (default: lsl)",
+        choices=("smbridge", "tls"), default='smbridge', help="SMbridge publisher or read-only DataHub observer",
     )
     parser.add_argument("--protocol-host", default="127.0.0.1")
     parser.add_argument("--protocol-port", type=int, help="TCP: 18765; DataHub mTLS: 15215")
@@ -475,7 +475,12 @@ def main() -> None:
         default=DEFAULT_FENCE_RADIUS_M,
         help="maximum fence radius r: XY [-r,r], Z [0,2r] (default: 2 m)",
     )
+    from bci_control_signal.manual_source import add_host_options
+    add_host_options(parser)
     args = parser.parse_args()
+    args.communication = args.communication or ('smbridge' if args.task == 'arm_reach' else 'lsl')
+    if args.arm_ca or args.arm_cert or args.arm_key or (args.communication == 'smbridge' and args.protocol_port):
+        parser.error('Peripheral connection settings belong to SMbridge')
     if args.protocol_port is not None and not 1 <= args.protocol_port <= 65535:
         parser.error("--protocol-port must be between 1 and 65535")
     if args.communication == 'tls':
@@ -495,49 +500,26 @@ def main() -> None:
         return
     if not math.isfinite(args.fence_radius) or args.fence_radius <= 0.0:
         raise SystemExit("--fence-radius must be positive and finite")
+    if args.choose_peripheral:
+        from ..qt_ui import application
+        from PySide6.QtWidgets import QInputDialog
+        app = application()
+        nodes = ['NODE_ROBOT_ARM', 'NODE_DRONE']
+        node, ok = QInputDialog.getItem(None, '键盘控制器', '下游 NODE', nodes,
+                                        int(args.task != 'arm_reach'), False)
+        if not ok:
+            return
+        args.task = ('arm_reach' if node == nodes[0] else
+                     args.task if args.task.startswith('quadrotor') else 'quadrotor_hover')
+    if args.task.startswith('quadrotor'):
+        args.view_3d = True
     is_uwb_task = args.task == "quadrotor_uwb"
     localization_label = "UWB-KF定位" if is_uwb_task else "视觉定位"
     config = load_config(args.task)
     controller_source_id = f"bci-{args.task}-keyboard-{uuid.uuid4()}"
     args._source_id = controller_source_id
-    if args.communication == "tcp":
-        from bci_control_signal.keyboard.protobuf_transport import ProtobufPublisher
-        outlet = ProtobufPublisher(args.protocol_host, args.protocol_port or 18765)
-    elif args.communication == "mtls":
-        from bci_control_signal.keyboard.protobuf_transport import ProtobufPublisher
-        from bci_control_signal.mtls import PeripheralMTLSConfig
-        mtls_config = None
-        if args.arm_ca or args.arm_cert or args.arm_key:
-            if not (args.arm_ca and args.arm_cert and args.arm_key):
-                parser.error("--communication mtls requires all of --arm-ca, --arm-cert and --arm-key when specified on CLI")
-            key_bytes = args.arm_key.read_bytes()
-            if b'ENCRYPTED' in key_bytes:
-                import getpass
-                key_password = getpass.getpass("Peripheral client key password: ")
-            else:
-                key_password = ''
-            mtls_config = PeripheralMTLSConfig(
-                host=args.protocol_host,
-                port=args.protocol_port or 18765,
-                ca_path=args.arm_ca,
-                cert_path=args.arm_cert,
-                key_path=args.arm_key,
-                password=key_password,
-            )
-        outlet = ProtobufPublisher(args.protocol_host, args.protocol_port or 18765, mtls_config=mtls_config)
-    else:
-        try:
-            from pylsl import StreamInfo, StreamOutlet
-        except ImportError as exc:
-            raise SystemExit("pylsl is required: install with `uv sync --extra lsl`") from exc
-        info = StreamInfo(
-            config["stream_name"], config["stream_type"], 1, 0, "string", controller_source_id
-        )
-        outlet = StreamOutlet(info)
-        if args.task == 'arm_reach':
-            args._simulation_outlet = StreamOutlet(StreamInfo(
-                config['stream_name'] + ' Simulation', 'BCIArmSimulationControl', 1, 0,
-                'string', controller_source_id + '-simulation'))
+    from bci_control_signal.manual_source import KeyboardPublisher
+    outlet = KeyboardPublisher()
     if args.task == "arm_reach":
         from bci_control_signal.keyboard.qt_arm import run
 
@@ -557,11 +539,17 @@ def main() -> None:
             "run bci-control-sim/tools/generate_takeoff_keys.py"
         )
     takeoff_signer = TakeoffAuthorizationSigner(args.takeoff_private_key)
-    telemetry_source = LSLTelloTelemetrySource()
-    fence_estimate_source = LSLFenceEstimateSource()
-    runtime_source = LSLRuntimeSource()
-    visual_stream_source = LSLVisualStreamSource()
-    safety_notice_source = LSLSafetyNoticeSource()
+    if args.communication == 'smbridge':
+        from .drone_feedback import DroneFeedback
+        feedback = DroneFeedback()
+        telemetry_source, fence_estimate_source, runtime_source, visual_stream_source, safety_notice_source = (
+            feedback.sources[k] for k in ('telemetry', 'estimate', 'runtime', 'visual', 'safety'))
+    else:
+        telemetry_source = LSLTelloTelemetrySource()
+        fence_estimate_source = LSLFenceEstimateSource()
+        runtime_source = LSLRuntimeSource()
+        visual_stream_source = LSLVisualStreamSource()
+        safety_notice_source = LSLSafetyNoticeSource()
     state = (SignalState(config["mappings"]) if args.communication == "lsl"
              else SignalState(config["mappings"], clock=time))
     view_3d = bool(args.view_3d)
@@ -578,6 +566,32 @@ def main() -> None:
     app = application()
     language = LanguageState("zh" if args.lang == "ch" else "en")
     root = DroneWindow(args, language)
+    from ..qt_manual_source import SourceTLSPanel
+    from PySide6.QtWidgets import QDialog, QPushButton, QVBoxLayout, QMessageBox
+    publication = QDialog(root)
+    publication.setWindowTitle('SMbridge · NODE_DRONE')
+    layout = QVBoxLayout(publication)
+    panel = SourceTLSPanel(args)
+    panel.output_mode.setDisabled(True)
+    layout.addWidget(panel)
+    toggle = QPushButton('发布到 SMbridge')
+    layout.addWidget(toggle)
+    def toggle_publication():
+        if outlet.source is None:
+            try:
+                outlet.source = panel.start(controller_source_id, keyboard=True, feedback=feedback.receive)
+            except (ValueError, OSError) as exc:
+                QMessageBox.warning(publication, 'TLS', str(exc))
+                return
+        else:
+            outlet.close()
+        panel.set_running(outlet.source is not None)
+        panel.output_mode.setDisabled(True)
+        toggle.setText('停止发布' if outlet.source else '发布到 SMbridge')
+    toggle.clicked.connect(toggle_publication)
+    settings = QPushButton('SMbridge · NODE_DRONE')
+    root.header.addWidget(settings)
+    settings.clicked.connect(publication.show)
     canvas, altitude_canvas, battery_canvas = root.fence, root.altitude, root.battery
     xy_drag_label, safety_label, telemetry_label = root.drag, root.safety, root.telemetry
     manual_control_banner = root.banner
@@ -1833,6 +1847,8 @@ def main() -> None:
         elif now - last_visual_stream_at > 1.25:
             root.set_disconnected(had_frame=visual_stream_had_frame)
         telemetry = telemetry_source.read_latest(runtime_endpoint_id)
+        if telemetry is not None and args.communication == 'smbridge':
+            root.record_telemetry(telemetry)
         fence_estimate = fence_estimate_source.read_latest(runtime_endpoint_id)
         if fence_estimate is not None and session_initialized:
             localization_source = fence_estimate.source

@@ -1,6 +1,7 @@
 """Publish keyboard snapshots as framed data_message messages."""
 
 import json
+import select
 import socket
 import ssl
 import struct
@@ -34,7 +35,7 @@ def payload_to_message(payload):
 
     common = {key: fields.pop(key) for key in (
         "task", "phase", "source_id", "sequence", "active", "action", "speed_percent",
-        "fence_revision") if key in fields}
+        "fence_revision", "manual_rates") if key in fields}
     if branch in ("gripper", "motion", "drone_command"):
         fields["signal"] = signal
     if "fence_scene" in fields:
@@ -54,6 +55,36 @@ class ProtobufPublisher:
         else:
             self.context = ssl.create_default_context(cafile=ca_file) if tls else None
         self.sock = None
+        self.feedback = None
+        self.feedback_protocol = 'arm-telemetry/1'
+        self.buffer = bytearray()
+
+    def poll_feedback(self):
+        sock = self.sock
+        if not self.feedback or sock is None:
+            return
+        try:
+            for _ in range(8):
+                if not sock.pending() and not select.select([sock], [], [], 0)[0]:
+                    break
+                chunk = sock.recv(65536)
+                if not chunk:
+                    raise ConnectionError('机械臂 TLS 已断开')
+                self.buffer.extend(chunk)
+                while len(self.buffer) >= 4:
+                    size, = struct.unpack_from('!I', self.buffer)
+                    if not 0 < size <= 4 << 20:
+                        raise ConnectionError('无效 TLS 回流帧')
+                    if len(self.buffer) < size + 4:
+                        break
+                    raw = bytes(self.buffer[4:4+size])
+                    del self.buffer[:4+size]
+                    self.feedback(raw)
+        except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError):
+            pass
+        except OSError:
+            self.close()
+            raise
 
     def configure_mtls(self, config: PeripheralMTLSConfig):
         self.close()
@@ -68,18 +99,27 @@ class ProtobufPublisher:
         try:
             if self.sock is None:
                 if self.gate is not None:
+                    if self.feedback:
+                        self.gate.context.set_alpn_protocols([self.feedback_protocol])
                     self.sock = self.gate.connect(timeout=3.0, nodelay=True)
+                    if self.feedback and self.sock.selected_alpn_protocol() != self.feedback_protocol:
+                        raise ConnectionError(f'外设回流协议不匹配: {self.feedback_protocol}')
                 else:
                     self.sock = socket.create_connection((self.host, self.port), timeout=0.25)
                     self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     if self.context:
                         self.sock = self.context.wrap_socket(self.sock, server_hostname=self.host)
             self.sock.sendall(struct.pack("!I", len(frame)) + frame)
+            if self.feedback:
+                self.sock.setblocking(False)
         except OSError:
             self.close()
             raise
 
     def close(self):
+        self.buffer.clear()
         if self.sock is not None:
             self.sock.close()
             self.sock = None
+            if self.feedback:
+                self.feedback(None)

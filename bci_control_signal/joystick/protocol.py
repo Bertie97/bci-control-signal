@@ -202,24 +202,29 @@ def parse_joystick_line(
     return None
 
 
+DEFAULT_DEADZONE = 0.01
+
+
 class JoystickMapper:
     """Map joystick X/Y + central button to WSAD + R and task SignalState events."""
 
     def __init__(
         self,
         *,
-        deadzone: float = 0.25,
+        deadzone: float = DEFAULT_DEADZONE,
         invert_x: bool = False,
         invert_y: bool = False,
+        swap_xy: bool = False,
         up_key: str = "w",
         down_key: str = "s",
         left_key: str = "a",
         right_key: str = "d",
         button_key: str = "r",
     ):
-        self.deadzone = _clamp(float(deadzone), 0.05, 0.95)
+        self.deadzone = _clamp(float(deadzone), 0.0, 0.95)
         self.invert_x = bool(invert_x)
         self.invert_y = bool(invert_y)
+        self.swap_xy = bool(swap_xy)
         self.up_key = up_key.lower()
         self.down_key = down_key.lower()
         self.left_key = left_key.lower()
@@ -227,6 +232,8 @@ class JoystickMapper:
         self.button_key = button_key.lower()
 
     def apply_inversion(self, x: float, y: float) -> tuple[float, float]:
+        if self.swap_xy:
+            x, y = y, x
         adj_x = -x if self.invert_x else x
         adj_y = -y if self.invert_y else y
         return _clamp(adj_x), _clamp(adj_y)
@@ -238,19 +245,15 @@ class JoystickMapper:
         if sample.button:
             active.append(self.button_key)
 
-        if y >= self.deadzone:
-            active.append(self.up_key)
-        elif y <= -self.deadzone:
-            active.append(self.down_key)
+        if y != 0 and abs(y) >= self.deadzone:
+            active.append(self.up_key if y > 0 else self.down_key)
 
-        if x <= -self.deadzone:
-            active.append(self.left_key)
-        elif x >= self.deadzone:
-            active.append(self.right_key)
+        if x != 0 and abs(x) >= self.deadzone:
+            active.append(self.right_key if x > 0 else self.left_key)
 
         if sample.button:
             primary = self.button_key.upper()
-        elif abs(x) < self.deadzone and abs(y) < self.deadzone:
+        elif not active:
             primary = "IDLE"
         elif abs(y) >= abs(x):
             primary = self.up_key.upper() if y > 0 else self.down_key.upper()

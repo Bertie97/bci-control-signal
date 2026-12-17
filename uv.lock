@@ -10,10 +10,32 @@ resolution-markers = [
 ]
 
 [[package]]
+name = "bci-control-arm"
+version = "0.1.0"
+source = { editable = "../bci-control-arm" }
+
+[package.metadata]
+requires-dist = [
+    { name = "cryptography", marker = "extra == 'pairing'", specifier = ">=45" },
+    { name = "protobuf", marker = "extra == 'pairing'", specifier = ">=6.30.2" },
+    { name = "protobuf", marker = "extra == 'realman'", specifier = ">=7.35.1" },
+    { name = "pylsl", marker = "extra == 'lsl'", specifier = ">=1.17" },
+    { name = "pylsl", marker = "extra == 'realman'", specifier = ">=1.17" },
+    { name = "pyside6", marker = "extra == 'pairing'", specifier = ">=6.7" },
+    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
+    { name = "qrcode", extras = ["pil"], marker = "extra == 'pairing'", specifier = ">=8" },
+    { name = "robotic-arm", marker = "extra == 'realman'", specifier = "==1.1.6" },
+    { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.9" },
+    { name = "scipy", marker = "extra == 'realman'", specifier = ">=1.11" },
+]
+provides-extras = ["pairing", "lsl", "realman", "dev"]
+
+[[package]]
 name = "bci-control-signal"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "bci-control-arm" },
     { name = "cryptography" },
     { name = "matplotlib" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
@@ -36,6 +58,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "bci-control-arm", editable = "../bci-control-arm" },
     { name = "cryptography", specifier = ">=45.0" },
     { name = "matplotlib", specifier = ">=3.8" },
     { name = "numpy", specifier = ">=1.26" },

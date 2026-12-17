@@ -66,18 +66,17 @@ class Telemetry:
 def test_runner_serializes_and_never_replays_after_cancel():
     telemetry, packets, clock = Telemetry(), [], [0]
     runner = ActionRunner(packets.append, telemetry, lambda: clock[0])
-    runner.start(ACTION)
+    runner.start_saved(ACTION['id'])
     rid = runner.request_id
     assert packets[-1]["command"] == "start"
     telemetry.results[rid] = {"status": "running"}
     clock[0] += 0.1
     runner.tick()
-    assert packets[-1]["command"] == "keepalive" and runner.index == 0
+    assert packets[-1]["command"] == "keepalive" and runner.request_id == rid
     telemetry.results[rid] = {"status": "succeeded"}
     runner.tick()
-    assert runner.index == 1 and runner.request_id != rid
-    assert packets[-1]["primitive"] == STEP
-    runner.cancel()
+    assert not runner.active
+    assert packets[0]['primitive'] == {'kind':'library', 'target':'test'}
     count = len(packets)
     telemetry.results[packets[-1]["request_id"]] = {"status": "succeeded"}
     runner.tick()
@@ -87,21 +86,21 @@ def test_runner_serializes_and_never_replays_after_cancel():
 def test_stale_state_cancels_and_cannot_start():
     telemetry, packets = Telemetry(), []
     runner = ActionRunner(packets.append, telemetry)
-    runner.start(ACTION)
+    runner.start_saved(ACTION['id'])
     telemetry.stale = True
     runner.tick()
     assert packets[-1]["command"] == "cancel" and not runner.active
     with pytest.raises(ValueError):
-        runner.start(ACTION)
+        runner.start_saved(ACTION['id'])
 
 
 def test_step_failure_does_not_start_next_step():
     telemetry, packets = Telemetry(), []
     runner = ActionRunner(packets.append, telemetry)
-    runner.start(ACTION)
+    runner.start_saved(ACTION['id'])
     telemetry.results[runner.request_id] = {"status": "failed", "message": "unreachable"}
     runner.tick()
-    assert not runner.active and runner.index == 0
+    assert not runner.active
     assert len([p for p in packets if p["command"] == "start"]) == 1
 
 
@@ -111,7 +110,7 @@ def test_oscillation_keeps_one_request_until_cancel_or_lost_state():
     runner.start_oscillation()
     rid = runner.request_id
     assert runner.oscillating
-    assert packets[-1]["primitive"]["kind"] == "joint_oscillation"
+    assert packets[-1]['primitive'] == {'kind':'library', 'target':'joint-oscillation'}
     telemetry.results[rid] = {"status": "running"}
     clock[0] = 1000
     runner.tick()
@@ -137,31 +136,26 @@ def test_oscillation_rejection_and_no_ack_turn_off():
     assert not runner.oscillating
 
 
-def test_consecutive_together_groups_and_timeout_progression():
+def test_timeout_does_not_advance_or_restart():
     telemetry, packets, clock = Telemetry(), [], [0]
     runner = ActionRunner(packets.append, telemetry, lambda: clock[0])
-    together = STEP | {"execution": "with_previous"}
-    runner.start(ACTION | {"steps": [STEP, together | {"target": "J3"},
-                                     together | {"target": "J7"}, STEP]})
-    primitive = packets[-1]["primitive"]
-    assert primitive["kind"] == "coordinated"
-    assert len(primitive["steps"]) == 3
+    runner.start_saved(ACTION['id'])
     rid = runner.request_id
     telemetry.results[rid] = {"status": "timeout_stopping"}
     runner.tick()
-    assert runner.request_id == rid and runner.index == 0
+    assert runner.request_id == rid
     telemetry.results[rid] = {"status": "timed_out"}
     runner.tick()
-    assert runner.index == 1 and runner.request_id != rid
-    assert packets[-1]["primitive"] == STEP
+    assert not runner.active and packets[-1]['command'] == 'cancel'
+    assert {p['request_id'] for p in packets} == {rid}
 
 
-def test_conflicting_group_rejected_before_publishing():
+@pytest.mark.parametrize('invalid', ['', '  ', None, ACTION])
+def test_only_ids_accepted_before_publishing(invalid):
     telemetry, packets = Telemetry(), []
     runner = ActionRunner(packets.append, telemetry)
-    with pytest.raises(ValueError, match="矛盾"):
-        runner.start(ACTION | {"steps": [STEP, STEP | {"execution": "with_previous",
-                                                       "mode": "decrease"}]})
+    with pytest.raises(ValueError, match='ID'):
+        runner.start_saved(invalid)
     assert not packets
 
 
@@ -172,13 +166,9 @@ def test_legacy_missing_fields_and_first_together():
         execution_groups([STEP | {"execution": "with_previous"}])
 
 
-def test_wrist_is_wrapped_for_old_receiver_rejection():
-    packets = []
-    runner = ActionRunner(packets.append, Telemetry())
+def test_wrist_validation():
     wrist = {"kind": "pose", "mode": "relative", "target": "end",
              "pose_mm_deg": [0] * 6, "wrist_deg": 5}
-    runner.start(ACTION | {"steps": [wrist]})
-    assert packets[-1]["primitive"] == {"kind": "coordinated", "steps": [wrist], "timeout_s": 60}
     for value in (float("nan"), True, 721):
         with pytest.raises(ValueError):
             validate_step(wrist | {"wrist_deg": value})

@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 
 from bci_control_signal.qt_ui import RoundedComboBox, key_name
 from .sources import discover_lsl_streams
+from .bridge import match_command, state_inputs
 
 
 class Capture(QLineEdit):
@@ -119,15 +120,45 @@ class MappingDialog(QDialog):
             form = QFormLayout()
             body.addLayout(form)
             self.action = RoundedComboBox()
-            self.action.addItems(sorted({a for a, v in catalog.values()} or {item.action}))
-            self.action.setCurrentText(item.action)
+            self.action.addItem(self.tr2('不输出', 'Unassigned'), '')
+            for label, (action, _) in catalog.items():
+                if self.action.findData(action) < 0:
+                    self.action.addItem(label if action.startswith('action:') else action, action)
+            self.action.setCurrentIndex(self.action.findData(item.action))
             self.value = OutputValue()
             self.value.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
             self.value.setDecimals(8)
             self.value.setRange(-1e12, 1e12)
+            def set_range():
+                probability = parent.tls_mode and not parent.descriptions.get(self.action.currentData(), {}).get('parameter')
+                self.value.setRange(0., 1.) if probability else self.value.setRange(-1e12, 1e12)
+            set_range()
+            self.action.currentIndexChanged.connect(set_range)
             self.value.setValue(item.value)
             form.addRow(self.tr2("协议动作", "Protocol action"), self.action)
+            self.value_mode = RoundedComboBox()
+            self.value_mode.addItems([self.tr2('固定值', 'Fixed value'), self.tr2('跟随输入流', 'Follow input')])
+            form.addRow(self.tr2('数值来源', 'Value source'), self.value_mode)
             form.addRow(self.tr2("输出值", "Output value"), self.value)
+            self.input_action = RoundedComboBox()
+            inputs = [m.signal for m in parent.config.mappings if m.input_mode != 'disabled']
+            self.input_action.addItems(inputs)
+            def select_input():
+                source = (match_command(self.action.currentData() or '', inputs) or
+                          match_command(state_inputs(parent.config).get(item.signal, item.signal), inputs))
+                self.input_action.setCurrentIndex(self.input_action.findText(source))
+            select_input()
+            if item.value_input:
+                self.input_action.setCurrentIndex(self.input_action.findText(item.value_input))
+            self.action.currentIndexChanged.connect(select_input)
+            form.addRow(self.tr2('输入动作', 'Input action'), self.input_action)
+            self.value_mode.setCurrentIndex(int(bool(item.value_input)))
+            def update_mode():
+                follow = bool(self.value_mode.currentIndex())
+                self.input_action.setEnabled(follow)
+                self.value.setEnabled(not follow)
+            self.value_mode.currentIndexChanged.connect(update_mode)
+            update_mode()
         row = QHBoxLayout()
         body.addLayout(row)
         row.addWidget(QLabel(self.tr2("曲线颜色", "Curve color")))
@@ -183,7 +214,13 @@ class MappingDialog(QDialog):
         obj = self.item
         obj.color = self.color
         if self.side:
-            obj.action = self.action.currentText()
+            if self.action.currentData() is None:
+                return
+            obj.action = self.action.currentData()
+            if self.value_mode.currentIndex() and not self.input_action.currentText():
+                return
+            obj.value_input = self.input_action.currentText() if self.value_mode.currentIndex() else ''
+            obj.automatic = False
             obj.value = self.value.value()
         else:
             mode = "keyboard" if self.tabs.currentIndex() else "lsl"

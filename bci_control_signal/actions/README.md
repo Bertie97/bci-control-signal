@@ -1,7 +1,6 @@
 # 机械臂动作库
 
-动作定义、键盘绑定、编辑界面与串行调度均属于本仓库的 `bci_control_signal/actions/`。
-`bci-control-arm` 不读取动作库，不接收流程队列，每次只执行一条原子指令。
+Qt 实机编辑器通过已经建立的运动 mTLS 会话向 `bci-control-arm` 请求动作目录，并发送单个动作的新增、更新、删除或字段改名指令。arm 校验版本、保存并在同一连接回执；不需要管理端口。桥接的下游动作列表来自配对会话，而不是本机 JSON。未连接或回执超时不视为保存成功。旧键盘入口和仿真流程不在此次迁移范围内。
 现有 W/A/S/D、方向键、Q/E 的连续手动控制保留，手动输入会取消流程。
 
 ## 使用
@@ -17,8 +16,7 @@ uv run python -m bci_control_signal.keyboard.keyboard_lsl --task arm_reach
 1. 新建动作，填写名称与可选快捷键（字母/数字；W/A/S/D/Q/E/R保留）。
 2. 选原子指令类型、对象、操作和数值，点击“追加指令”。
 3. 选中列表项后修改，点击“更新选中指令”；支持上移、下移、删除。
-4. 点击“保存动作库”。配置默认保存在本目录 `library.json`。
-   可用 `BCI_ARM_ACTION_LIBRARY=/absolute/path/library.json` 指定其他位置。
+4. 保存并等待 arm 回执。配置文件位于 arm 端，可在 arm 进程中用 `BCI_ARM_ACTION_LIBRARY=/absolute/path/library.json` 指定位置。
 5. “执行当前流程”执行当前已加入列表的指令；字段尚未追加/更新不会自动进入流程。
    主键盘窗口里的配置快捷键执行已保存的动作。编辑器内的输入文字不会触发运动快捷键。
 

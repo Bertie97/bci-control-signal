@@ -22,6 +22,44 @@ from PIL import Image
 DEFAULT_SERVER_NAME = "paired-arm.local"
 
 
+def connection_detail(stage, host, port, exc, server_name=None):
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        hint = '检查受信任 CA、有效期和服务名与证书 SAN 是否匹配'
+    elif isinstance(exc, ssl.SSLError):
+        hint = '检查两端 TLS 模式、客户端证书及双方信任的 CA'
+    elif isinstance(exc, socket.gaierror):
+        hint = '主机名解析失败，请核对主机名或填写 IP 地址'
+    elif isinstance(exc, ConnectionRefusedError):
+        hint = '连接被拒绝，请确认对端正在此地址和端口监听'
+    elif isinstance(exc, TimeoutError):
+        hint = '连接超时，请检查网络、防火墙和对端服务状态'
+    else:
+        hint = '请检查网络和对端服务状态'
+    dns = f'（TLS 服务名：{server_name}）' if server_name else ''
+    return f'{stage} {host}:{port}{dns}：{hint}。原始错误：{str(exc) or type(exc).__name__}'
+
+
+def load_identity(ctx, ca, cert, key, password, role):
+    check_tls_files(ca, cert, key, role)
+    try:
+        ctx.load_verify_locations(cafile=str(ca))
+    except OSError as exc:
+        raise OSError(f'无法加载 CA 证书 {Path(ca).absolute()}：请检查读取权限和 PEM 格式。{exc}') from exc
+    try:
+        ctx.load_cert_chain(cert, key, password=lambda: password or '')
+    except OSError as exc:
+        raise OSError(f'无法加载{role}证书 {Path(cert).absolute()} 和私钥 {Path(key).absolute()}：'
+                      f'请检查读取权限、PEM 格式、密钥配对和私钥口令。{exc}') from exc
+
+
+def check_tls_files(ca, cert, key, role):
+    missing = [f'{kind}：{Path(path).absolute()}' for kind, path in
+               [('CA 证书', ca), (f'{role}证书', cert), (f'{role}私钥', key)]
+               if not Path(path).is_file()]
+    if missing:
+        raise FileNotFoundError('缺少 TLS 身份文件（需要普通文件）：\n' + '\n'.join(missing))
+
+
 def read_certificate(path: str | Path) -> bytes:
     """Read a single PEM client certificate from a .crt/.pem file or QR image."""
     cert_path = Path(path)
@@ -65,6 +103,7 @@ def build_client_context(
     password: str = "",
 ) -> ssl.SSLContext:
     """Build a TLS 1.3 mutual-TLS client context from CA, cert/QR, and private key."""
+    check_tls_files(ca_path, cert_path, key_path, '客户端')
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     ctx.load_verify_locations(cafile=str(ca_path))
@@ -97,12 +136,14 @@ class PeripheralMTLSGate:
             raw.close()
             raise
 
-def probe_peripheral_mtls(config: PeripheralMTLSConfig, timeout: float = 0.25) -> tuple[bool, str]:
+def probe_peripheral_mtls(config: PeripheralMTLSConfig, timeout: float = 0.25) -> tuple[bool, str | ConnectionRefusedError]:
     """Try a quick mTLS handshake against a peripheral endpoint and close immediately."""
     try:
         sock = PeripheralMTLSGate(config).connect(timeout=timeout)
+    except ConnectionRefusedError as exc:
+        return False, exc
     except Exception as exc:
-        return False, str(exc)
+        return False, connection_detail('检测下游', config.host, config.port, exc, config.server_name)
     try:
         sock.close()
     except OSError:
@@ -236,14 +277,120 @@ def build_local_mtls_config(
 
 
 def default_upstream_identity_dir() -> Path:
-    """Return the fixed OS-specific system data directory for upstream mTLS identity files."""
+    """Return the OS-specific user-writable data directory for upstream mTLS identity files."""
     if sys.platform == "win32":
-        base = os.environ.get("PROGRAMDATA") or os.environ.get("ProgramFiles") or r"C:\ProgramData"
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
         return Path(base) / "BCI-Control" / "upstream-mtls"
     if sys.platform == "darwin":
-        return Path("/Library/Application Support/BCI-Control/upstream-mtls")
-    return Path("/var/lib/bci-control/upstream-mtls")
+        return Path.home() / "Library" / "Application Support" / "BCI-Control" / "upstream-mtls"
+    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(base) / "bci-control" / "upstream-mtls"
 
+
+
+def default_upstream_device_name() -> str:
+    """Return a valid DNS label derived from the local hostname for upstream CSRs."""
+    import re
+    import socket
+
+    raw = (socket.gethostname() or "sm-bridge").split(".", 1)[0]
+    cleaned = re.sub(r"[^a-zA-Z0-9-]", "-", raw).strip("-")
+    if not cleaned or not cleaned[0].isalpha():
+        cleaned = f"sm-{cleaned}" if cleaned else "sm-bridge"
+    cleaned = cleaned[:63].rstrip("-")
+    return cleaned or "sm-bridge"
+
+
+def generate_upstream_request(
+    directory: Path | None = None,
+    *,
+    name: str | None = None,
+    password: bytes | None = None,
+    overwrite: bool = False,
+    server: bool = False,
+) -> tuple[Path, Path]:
+    """Generate smbridge.key and smbridge.csr in the upstream mTLS identity directory."""
+    import re
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    target = Path(directory) if directory is not None else (manual_identity_dir() if server else default_upstream_identity_dir())
+    device_name = (name or default_upstream_device_name()).strip()
+    if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9-]{0,61}[a-zA-Z0-9]|[a-zA-Z]", device_name):
+        raise ValueError("Choose a DNS label such as arm-01 or exo-01")
+
+    stem = 'terminal' if server else 'smbridge'
+    key_path = target / f'{stem}.key'
+    csr_path = target / f'{stem}.csr'
+    if not overwrite and (key_path.exists() or csr_path.exists()):
+        raise FileExistsError(f"Identity files already exist in {target}")
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, device_name)])
+    builder = x509.CertificateSigningRequestBuilder().subject_name(subject)
+    if server:
+        from cryptography.x509.oid import ExtendedKeyUsageOID
+        builder = builder.add_extension(x509.SubjectAlternativeName([x509.DNSName(device_name)]), critical=False)
+        builder = builder.add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+    csr = builder.sign(key, hashes.SHA256())
+    encryption = (
+        serialization.BestAvailableEncryption(password)
+        if password
+        else serialization.NoEncryption()
+    )
+    key_bytes = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        encryption,
+    )
+    target.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        try:
+            os.chmod(target, 0o700)
+        except OSError:
+            pass
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if overwrite else os.O_EXCL)
+    with os.fdopen(os.open(key_path, flags, 0o600), 'wb') as handle:
+        handle.write(key_bytes)
+    if os.name == "posix":
+        try:
+            os.chmod(key_path, 0o600)
+        except OSError:
+            pass
+    csr_path.write_bytes(csr.public_bytes(serialization.Encoding.PEM))
+    return key_path, csr_path
+
+
+def manual_identity_dir() -> Path:
+    return default_upstream_identity_dir().with_name('manual-source-mtls')
+
+
+def resolve_upstream_identity_files(directory: Path | None = None) -> tuple[Path, Path, Path]:
+    """Return (ca_path, cert_path, key_path), preferring smbridge.* with terminal.* fallback."""
+    target = Path(directory) if directory is not None else default_upstream_identity_dir()
+    ca_path = target / "rootCA.crt"
+    if (target / "smbridge.key").is_file() or (target / "smbridge.crt").is_file():
+        return ca_path, target / "smbridge.crt", target / "smbridge.key"
+    if (target / "terminal.key").is_file() or (target / "terminal.crt").is_file():
+        return ca_path, target / "terminal.crt", target / "terminal.key"
+    return ca_path, target / "smbridge.crt", target / "smbridge.key"
+
+
+def upstream_identity_status(directory: Path | None = None) -> tuple[str, Path]:
+    """Return ('ready' | 'pending' | 'missing', directory) for the upstream mTLS folder."""
+    target = Path(directory) if directory is not None else default_upstream_identity_dir()
+    ca_path, cert_path, key_path = resolve_upstream_identity_files(target)
+    has_key = key_path.is_file()
+    has_csr = (target / "smbridge.csr").is_file() or (target / "terminal.csr").is_file()
+    has_cert = cert_path.is_file()
+    has_ca = ca_path.is_file()
+    if has_key and has_cert and has_ca:
+        return "ready", target
+    if has_key and has_csr:
+        return "pending", target
+    return "missing", target
 
 MDNS_ADDR = "224.0.0.251"
 MDNS_PORT = 5353
@@ -520,3 +667,57 @@ def discover_upstream_tls_hosts(
             elif res is not None:
                 found.append(DiscoveredUpstreamHost(host=h, port=p, server_name=res[1], via_mdns=False))
     return found
+
+
+def resolve_upstream_tls_host(
+    certs_dir: Path | None = None,
+    *,
+    port: int = 15215,
+    timeout: float = 0.35,
+    role: str = "robotarm",
+) -> DiscoveredUpstreamHost | None:
+    """Auto-discover an upstream DataHub TLS endpoint, preferring one trusted by rootCA.crt."""
+    found = discover_upstream_tls_hosts(port=port, timeout=timeout, role=role)
+    if not found:
+        return None
+    ca_path = (Path(certs_dir) if certs_dir is not None else default_upstream_identity_dir()) / "rootCA.crt"
+    if ca_path.is_file():
+        for item in found:
+            try:
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ctx.hostname_checks_common_name = False
+                ctx.load_verify_locations(cafile=str(ca_path))
+                with socket.create_connection((item.host, item.port), timeout=timeout) as raw:
+                    with ctx.wrap_socket(raw, server_hostname=item.server_name or item.host):
+                        return item
+            except OSError:
+                continue
+    return found[0]
+
+
+def probe_upstream_mtls(
+    certs_dir: Path | None,
+    host: str,
+    port: int = 15215,
+    *,
+    server_name: str = "",
+    password: str = "",
+    timeout: float = 0.5,
+) -> tuple[bool, str]:
+    """Try an upstream mTLS handshake and return (ok, error_detail)."""
+    target_host = (host or "").strip()
+    if not target_host:
+        return False, "未指定或未发现上游主机"
+    ca_path, cert_path, key_path = resolve_upstream_identity_files(certs_dir)
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.hostname_checks_common_name = False
+        load_identity(ctx, ca_path, cert_path, key_path, password, '上游客户端')
+    except (ValueError, OSError) as exc:
+        return False, str(exc)
+    try:
+        with socket.create_connection((target_host, int(port)), timeout=timeout) as raw:
+            with ctx.wrap_socket(raw, server_hostname=(server_name or target_host)):
+                return True, ""
+    except Exception as exc:
+        return False, connection_detail('检测上游', target_host, port, exc, server_name or target_host)

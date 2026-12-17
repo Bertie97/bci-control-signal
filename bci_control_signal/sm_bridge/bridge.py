@@ -5,6 +5,9 @@ import argparse
 import json
 import logging
 import math
+import operator
+import random
+import re
 import threading
 import time
 import uuid
@@ -13,6 +16,7 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+from .evidence import Evidence, conditions, install_five_way
 
 LOGGER = logging.getLogger("sm_bridge")
 
@@ -73,6 +77,123 @@ class OutputSignal:
     enabled: bool = True
     template: dict[str, Any] = field(default_factory=dict)
     color: str = ""
+    value_input: str = ""
+    automatic: bool = False
+
+
+def match_command(name, candidates):
+    """Prefer exact command names, then unique whole-token containment."""
+    def tokens(text):
+        return re.findall(r'[^\W_]+', text.casefold())
+    def contains(a, b):
+        return bool(b) and any(a[i:i+len(b)] == b for i in range(len(a)-len(b)+1))
+    target = tokens(name)
+    choices = [(key, tokens(key)) for key in candidates]
+    exact = [key for key, parts in choices if parts == target]
+    matches = exact or [key for key, parts in choices if contains(parts, target) or contains(target, parts)]
+    return matches[0] if len(matches) == 1 else ''
+
+
+def state_inputs(config):
+    inputs = [m.signal for m in config.mappings]
+    explicit = config.policy_config.get('state_inputs')
+    if explicit is not None:
+        return {s: k if k in inputs else '' for s,k in explicit.items()}
+    names = dict.fromkeys([*inputs, *(o.signal for o in config.outputs if not o.automatic)])
+    return {s: match_command(s, inputs) for s in names}
+
+
+def condition_states(config, source, target):
+    """One display name per input, preferring this edge's output endpoint."""
+    pairs = state_inputs(config)
+    names = {m.signal: m.signal for m in config.mappings}
+    if config.policy_config.get('profile') == 'claw':
+        names['action_completed'] = 'action_completed'
+    for state in [*pairs, target, source]:
+        if pairs.get(state):
+            names[pairs[state]] = state
+    return list(dict.fromkeys([*names.values(), *(s for s,k in pairs.items() if not k)]))
+
+
+def passthrough(config):
+    return config.policy_type == 'classification_state_machine' and (
+        config.policy_config.get('graph_enabled') is False or config.policy_config.get('enter_threshold') == 0)
+
+
+def ambiguous_inputs(config):
+    seen, duplicates = set(), set()
+    for source in state_inputs(config).values():
+        if source and source in seen:
+            duplicates.add(source)
+        seen.add(source)
+    return sorted(duplicates)
+
+
+def direct_state(config, scores):
+    safe = config.policy_config.get('safe_class', 'idle')
+    if not scores or ambiguous_inputs(config):
+        return safe
+    pairs = state_inputs(config)
+    if pairs:
+        scores = {key:v for key,v in scores.items() if key in pairs.values()}
+        if not scores:
+            return safe
+    peak = max(scores.values())
+    winners = [k for k,v in scores.items() if math.isclose(v, peak, abs_tol=1e-9)]
+    if peak <= 0 or len(winners) != 1:
+        return safe
+    return next((s for s,k in pairs.items() if k == winners[0]), safe) if pairs else winners[0]
+
+
+def state_scores(config, scores):
+    states = state_inputs(config)
+    if not scores or (not states and 'state_inputs' not in config.policy_config):
+        return scores
+    return {name: scores[source] for name, source in states.items() if source in scores}
+
+
+def sync_outputs(config, catalog, field_names=None):
+    from .control_profiles import GAMEPAD_COMMANDS, sync_input_profile
+    sync_input_profile(config)
+    install_five_way(config)
+    existing = {row.signal: row for row in config.outputs}
+    used = {row.color.lower() for row in existing.values() if row.color}
+    palette = ['#167d8d', '#c74748', '#946b12', '#4776b4', '#9159aa', '#36864a', '#b85822', '#aa457e']
+    rows = []
+    for state, source in state_inputs(config).items():
+        row = existing.get(state) or OutputSignal(state, '', 1., automatic=True)
+        if not row.color:
+            available = [color for color in palette if color not in used]
+            if available:
+                row.color = random.choice(available)
+            else:
+                while not row.color or row.color in used:
+                    row.color = '#' + ''.join(f'{random.randint(40, 185):02x}' for _ in range(3))
+            used.add(row.color)
+        if row.automatic:
+            match = match_command(state, catalog) or match_command(source, catalog)
+            if config.policy_config.get('profile') == 'gamepad_classification':
+                match = 'control:' + GAMEPAD_COMMANDS[source] if source in GAMEPAD_COMMANDS else ''
+            if config.policy_config.get('profile') == 'gamepad_regression':
+                # Physical buttons must not inherit the five-way mode aliases.
+                match = {'x': 'control:j7_ccw', 'b': 'control:j7_cw',
+                         'l2': 'control:gripper_jog_open', 'r2': 'control:gripper_jog_close',
+                         'l1': 'control:gripper_to_8900', 'r1': 'control:gripper_to_0'}.get(source, '')
+            if state in config.policy_config.get('mode_actions', {}):
+                match = config.policy_config['mode_actions'][state]
+            elif config.policy_config.get('five_way'):
+                if state in ('gripper_cycle', 'mode_next'):
+                    match = 'control:gripper_cycle' if state == 'gripper_cycle' else 'mode_next'
+                elif state == 'click' and not passthrough(config):
+                    match = ''
+            match = (field_names or {}).get(match,match)
+            row.action, row.value = catalog.get(match, ('', 1.))
+            row.active = [match] if match else []
+        rows.append(row)
+    config.outputs = rows
+
+
+LATENCY_TOLERANCES_MS = (100, 200, 500, 1000)
 
 
 @dataclass
@@ -86,6 +207,7 @@ class BridgeConfig:
     task: str = "quadrotor_hover"
     alpha: float = 0.20
     stale_after_s: float = 0.12
+    latency_tolerance_ms: int = 200
     enter_threshold: float = 0.60
     exit_threshold: float = 0.40
     action_hold_s: float = 0.10
@@ -111,6 +233,9 @@ class BridgeConfig:
     policy_config: dict[str, Any] = field(
         default_factory=lambda: {
             "safe_class": "idle",
+            "regression_window_s": 0.20,
+            "process_noise": 0.10,
+            "measurement_noise": 0.05,
             "enter_threshold": 0.60,
             "exit_threshold": 0.40,
             "window_s": 0.10,
@@ -126,13 +251,21 @@ class BridgeConfig:
         }
     )
 
+    tls: dict[str, Any] = field(default_factory=dict)
+
     def validate(self) -> None:
+        if self.latency_tolerance_ms not in LATENCY_TOLERANCES_MS:
+            raise ValueError('延时容差必须为 100、200、500 或 1000 ms')
+        from .tls_settings import validate_settings
+        from .regression import validate_settings as validate_regression
+        validate_regression(self.policy_config)
+        validate_settings(self.tls)
         if not 0 < self.alpha <= 1:
             raise ValueError("alpha must be in (0, 1]")
         for name in ("stale_after_s", "input_rate_hz", "output_rate_hz"):
             if getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be positive")
-        if not 0 <= self.exit_threshold <= self.enter_threshold <= 1:
+        if not (passthrough(self) or 0 <= self.exit_threshold <= self.enter_threshold <= 1):
             raise ValueError("thresholds must satisfy 0 <= exit <= enter <= 1")
         if self.smoother_type not in SMOOTHER_TYPES:
             raise ValueError(f"unknown smoother type: {self.smoother_type}")
@@ -156,10 +289,13 @@ class BridgeConfig:
             item.setdefault("input_mode_before_disabled", "lsl")
         data["mappings"] = [ActionMapping(**item) for item in data.get("mappings", [])]
         data["outputs"] = [OutputSignal(**item) for item in data.get("outputs", [])]
-        if not data["outputs"]:
-            data["outputs"] = default_config().outputs
         result = cls(**data)
         result.validate()
+        from .tls_settings import PATH_KEYS
+        for key in PATH_KEYS:
+            if key in result.tls:
+                value = Path(result.tls[key]).expanduser()
+                result.tls[key] = str(value if value.is_absolute() else Path(path).resolve().parent / value)
         return result
 
 
@@ -368,7 +504,7 @@ class WindowStateMachine:
         while len(self.evidence) > 1 and self.evidence[1][0] <= start:
             self.evidence.pop(0)
         covered_from = max(start, self.evidence[0][0])
-        coverage = max(0.0, now - covered_from)
+        coverage = self.window_s if self.evidence[0][0] <= start else max(0.0, now - covered_from)
         positive = 0.0
         for index, (observed_at, qualifies) in enumerate(self.evidence):
             next_at = self.evidence[index + 1][0] if index + 1 < len(self.evidence) else now
@@ -387,6 +523,206 @@ class WindowStateMachine:
     def _set_current(self, value: str) -> None:
         self.current = value
         self._clear_candidate()
+
+
+class GraphStateMachine:
+    """Evaluate outgoing edges independently; stale input always returns to safety."""
+
+    comparisons = {'>': operator.gt, '<': operator.lt, '=': operator.eq, '≈': math.isclose,
+                   '≥': operator.ge, '≤': operator.le, '≠': operator.ne,
+                   '>=': operator.ge, '<=': operator.le}
+
+    def __init__(self, config):
+        self.current = self.safe_class = config.get('safe_class', 'idle')
+        self.edges = []
+        self.event_edges = []
+        self.after_output = {}
+        self.last_input = None
+        self.levels = {}
+        self.pressed_at = {}
+        self.show_entry = False
+        self.pending_release = None
+        for edge in config['transitions']:
+            rule = edge.get('condition_config', {})
+            if rule.get('trigger'):
+                if rule['trigger']['kind'] == 'after_output':
+                    self.after_output.setdefault(edge['source'], edge['target'])
+                    continue
+                self.event_edges.append((edge['source'], edge['target'], rule['trigger']))
+                continue
+            window = WindowStateMachine(dict(config, window_s=rule.get('time_window_s', config.get('window_s', .1))))
+            self.edges.append((edge['source'], edge['target'], rule.get('conditions', []), window))
+
+    def observe(self, inputs, stamp, stale_after):
+        """Consume raw samples in source time, never extrapolate a held key over silence."""
+        if self.last_input is not None:
+            if stamp < self.last_input:
+                return
+            if stamp - self.last_input > stale_after:
+                self.update({}, stamp, stale=True)
+        self.last_input = stamp
+        ready = []
+        for key in dict.fromkeys(r['input'] for _, _, r in self.event_edges):
+            if key not in inputs:
+                continue
+            down = inputs[key] >= .5
+            before = self.levels.get(key)
+            self.levels[key] = down
+            if before is False and down:
+                self.pressed_at[key] = stamp
+            start = self.pressed_at.get(key)
+            if start is None:
+                continue
+            elapsed_us = round((stamp - start) * 1e6)
+            for source, target, rule in self.event_edges:
+                if source != self.current or rule['input'] != key:
+                    continue
+                kind = rule['kind']
+                limit = round(rule.get('seconds', .3) * 1e6)
+                released = before and not down
+                if ((kind == 'press' and before is False and down) or
+                    (kind == 'release' and released) or
+                    (kind == 'short_release' and released and elapsed_us < limit) or
+                    (kind == 'held' and before and elapsed_us >= limit)):
+                    ready.append((kind == 'held', target, key if kind == 'held' and released else None))
+            if not down:
+                self.pressed_at.pop(key, None)
+        if ready:
+            _, self.current, self.pending_release = max(ready, key=lambda item: item[0])
+            self.show_entry = True
+            for _, _, _, window in self.edges:
+                window._clear_candidate()
+
+    def update(self, scores, now, *, stale):
+        if not stale and scores and self.show_entry:
+            self.show_entry = False
+            return self.current
+        if not stale and scores and self.pending_release is not None:
+            key, self.pending_release = self.pending_release, None
+            for source, target, rule in self.event_edges:
+                if source == self.current and rule['input'] == key and rule['kind'] == 'release':
+                    self.current = target
+                    return target
+        if not stale and scores and self.current in self.after_output:
+            self.current = self.after_output[self.current]
+            return self.current
+        ready = []
+        for source, target, rules, window in self.edges:
+            if stale or not scores or source != self.current:
+                window._clear_candidate()
+                continue
+            qualifies = False
+            for i, rule in enumerate(rules):
+                var = rule['variable']
+                label = {'P_source': source, 'P_target': target}.get(var, rule.get('state'))
+                value = window.window_coverage_s / max(window.window_s, 1e-12) if var == 'coverage' else scores.get(label)
+                passed = value is not None and self.comparisons[rule['operator']](value, rule['threshold'])
+                qualifies = passed if not i else (qualifies or passed) if rule.get('join') == 'or' else (qualifies and passed)
+            if window._window_ready(target, qualifies, now):
+                ready.append(target)
+        if stale or not scores:
+            self.current = self.safe_class
+            self.last_input = None
+            self.levels.clear()
+            self.pressed_at.clear()
+            self.show_entry = False
+            self.pending_release = None
+        elif ready:
+            self.current = max(ready, key=lambda name: scores.get(name, 0.))
+            for _, _, _, window in self.edges:
+                window._clear_candidate()
+        return self.current
+
+
+class ProbabilityGraph(GraphStateMachine):
+    def __init__(self, config):
+        self.current = self.safe_class = config.get('safe_class', 'idle')
+        self.inputs = config.get('state_inputs', {})
+        self.windows = []
+        self.entry_state = None
+        self.return_edges = {(e['source'],e['target']) for e in config['transitions'] if e.get('return_to_entry')}
+        self.after_output = {}
+        self.last_input = None
+        self.event_edges = True  # Request every timestamped input sample from both transports.
+        self.emitted = False
+        self.mode_idles = set(config.get('mode_idles', ()))
+        self.wait_neutral = bool(self.mode_idles)
+        self.claw = config.get('profile') == 'claw'
+        self.click_consumed = False
+        for edge in config['transitions']:
+            a, b, rule = edge['source'], edge['target'], edge['condition_config']
+            if rule.get('trigger', {}).get('kind') == 'after_output':
+                self.after_output[a] = b
+            else:
+                rules = conditions(rule)
+                kind = config.get('input_kind')
+                if kind in ('probability','value'):
+                    rules = [dict(r, variable=('V' if kind == 'value' else 'P') + r['variable'][1:]) for r in rules]
+                self.windows.append((a, b, [Evidence(r, self.inputs.get(a,a), self.inputs.get(b,b)) for r in rules]))
+
+    def observe(self, inputs, stamp, stale_after, *, values=None):
+        if self.last_input is not None and stamp < self.last_input:
+            return
+        if self.last_input is not None and stamp-self.last_input > stale_after:
+            self.update({}, stamp, stale=True)
+        self.last_input = stamp
+        self.evaluate(inputs, stamp, values)
+
+    def evaluate(self, scores, stamp, values=None):
+        ready = []
+        self.observe_release(scores)
+        if self.wait_neutral:
+            if scores.get('idle', 0.) <= .5 or any(v >= .5 for k,v in scores.items() if k not in ('idle','action_completed')):
+                return
+            self.wait_neutral = False
+        def named(raw):
+            return {**raw, **{s:raw[k] for s,k in self.inputs.items() if k in raw},
+                    **{s:float(self.current == s) for s,k in self.inputs.items() if not k}}
+        prob_x = named(scores)
+        value_x = named(values or {})
+        for a,b,windows in self.windows:
+            ok = False
+            for i, w in enumerate(windows):
+                scalar = w.rule['variable'].startswith('V_')
+                raw = (values or {}) if scalar else scores
+                passed = w.sample((value_x if scalar else prob_x) if w.rule['variable'].endswith('_X') else raw, stamp)
+                ok = passed if not i else (ok or passed) if w.rule.get('join') == 'or' else (ok and passed)
+            if self.claw and self.click_consumed and b in ('lift', 'put'):
+                continue
+            if a == self.current and ok and ((a,b) not in self.return_edges or b == self.entry_state):
+                ready.append(b)
+        if ready and self.current not in self.after_output:
+            self.entry_state, self.current = self.current, max(ready, key=lambda n: prob_x.get(n, 0.))
+            if self.claw and self.current in ('lift', 'put'):
+                self.click_consumed = True
+            if self.current in self.mode_idles:
+                self.wait_neutral = not self.claw
+                for _,_,windows in self.windows:
+                    for w in windows:
+                        w.history.clear()
+            self.emitted = False
+
+    def observe_release(self, scores):
+        if scores.get('click', 1.) < .4:
+            self.click_consumed = False
+
+    def update(self, scores, now, *, stale):
+        if stale or not scores:
+            self.entry_state = None
+            self.current = self.safe_class
+            self.wait_neutral = bool(self.mode_idles)
+            self.click_consumed = False
+            self.last_input = None
+            self.emitted = False
+            for _,_,ws in self.windows:
+                for w in ws:
+                    w.history.clear()
+        elif self.current in self.after_output and self.emitted:
+            self.current = self.after_output[self.current]
+        elif self.last_input is None:
+            self.evaluate(scores, now)
+        self.emitted = True
+        return self.current
 
 
 class HysteresisPolicy:
@@ -431,11 +767,15 @@ class HysteresisPolicy:
 
 def build_policy(config: BridgeConfig) -> Any | None:
     policy_config = dict(config.policy_config)
+    policy_config['state_inputs'] = state_inputs(config)
     policy_config.setdefault("enter_threshold", config.enter_threshold)
     policy_config.setdefault("exit_threshold", config.exit_threshold)
-    if config.policy_type == "none":
+    if (config.policy_type == "none" or passthrough(config) or
+            (policy_config.get('mode_idles') and config.policy_type != 'classification_state_machine')):
         return None
     if config.policy_type == "classification_state_machine":
+        if policy_config.get('graph_edited'):
+            return ProbabilityGraph(policy_config)
         return WindowStateMachine(policy_config)
     if config.policy_type == "classification_hysteresis":
         return HysteresisPolicy(policy_config)
@@ -565,6 +905,7 @@ def map_action(
     task: str,
     source_id: str,
     sequence: int,
+    inputs=None,
 ) -> dict[str, Any]:
     item = next((mapping for mapping in mappings if mapping.signal == action), None)
     if item is None:
@@ -573,7 +914,7 @@ def map_action(
         output_signal, output_action, value, active, template = (
             item.signal,
             item.action,
-            item.value,
+            (inputs or {}).get(item.value_input, 0.) if item.value_input else item.value,
             item.active,
             item.template,
         )
@@ -597,6 +938,8 @@ def map_action(
         "timestamp": time.time(),
     }
     payload.update(template)
+    if output_action.startswith('action:'):
+        payload.update(signal=output_action, active=[output_action], phase='update')
     return payload
 
 
@@ -740,6 +1083,7 @@ def run(
     status_callback: Any | None = None,
     keyboard_provider: Any | None = None,
     input_callback: Any | None = None,
+    state_callback: Any | None = None,
     stop_event: threading.Event | None = None,
 ) -> int:
     config.validate()
@@ -755,7 +1099,7 @@ def run(
     classes = tuple(item.signal for item in enabled_inputs)
     if "idle" not in classes:
         raise ValueError("an idle input signal is required as the safe class")
-    outputs = [item for item in config.outputs if item.enabled]
+    outputs = [item for item in config.outputs if item.enabled and item.action]
     idle_output = OutputSignal("idle", "emg_decoder", 0.0, [])
     source_id = f"sm-bridge-{uuid.uuid4()}"
     source_groups = lsl_source_groups(config.mappings)
@@ -777,6 +1121,9 @@ def run(
         float(smoother_config.get("keyboard_transition_s", 0.20))
     )
     policy = build_policy(config)
+    event_input = isinstance(policy, GraphStateMachine) and bool(policy.event_edges)
+    if event_input:
+        from pylsl import local_clock, proc_clocksync
     sequence = 0
     last_lsl_received = 0.0
     latest_smoothed_lsl: dict[str, float] = {}
@@ -808,7 +1155,8 @@ def run(
                     streams = resolve_byprop(stream_property, stream_value, timeout=0.05)
                     streams = [stream for stream in streams if stream.type() == expected_type]
                     if streams:
-                        inlets[source] = StreamInlet(streams[0], max_buflen=1, recover=False)
+                        options = {'processing_flags': proc_clocksync} if event_input else {}
+                        inlets[source] = StreamInlet(streams[0], max_buflen=1, recover=False, **options)
                 if source_groups and len(inlets) == len(source_groups):
                     report("connected", f"{len(inlets)}/{len(source_groups)} LSL")
                 elif source_groups:
@@ -816,10 +1164,22 @@ def run(
                 else:
                     report("connected", "keyboard")
                 received_probabilities: list[dict[str, float]] = []
+                events = []
                 for source, inlet in tuple(inlets.items()):
                     sample = None
                     try:
-                        sample = pull_latest_sample(inlet)
+                        if event_input:
+                            for _ in range(512):
+                                frame, stamp = inlet.pull_sample(timeout=0.)
+                                if not frame:
+                                    break
+                                if not -.01 <= local_clock() - stamp <= config.stale_after_s:
+                                    continue
+                                sample = frame
+                                values = decode_lsl_probabilities(frame[0] if len(frame) == 1 else frame, source_groups[source], classes)
+                                events.append((stamp, {m.signal: values.get(m.signal, 0.) for m in source_groups[source]}))
+                        else:
+                            sample = pull_latest_sample(inlet)
                         if sample:
                             raw = sample[0] if len(sample) == 1 else sample
                             received_probabilities.append(
@@ -830,12 +1190,18 @@ def run(
                         inlets.pop(source, None)
                         report("disconnected", str(exc))
                 pressed = set(keyboard_provider() if keyboard_provider is not None else ())
+                if event_input:
+                    keyboard = {m.signal: float(m.keyboard_key.lower() in {k.lower() for k in pressed}) for m in enabled_inputs if m.input_mode == 'keyboard'}
+                    if keyboard:
+                        events.append((local_clock(), keyboard))
+                    for stamp, values in sorted(events, key=lambda entry: entry[0]):
+                        policy.observe(values, stamp, config.stale_after_s)
                 if received_probabilities:
                     received_lsl = {
                         name: max(item[name] for item in received_probabilities) for name in classes
                     }
                     sample_time = time.monotonic()
-                    smoothed_values = smoother.update(
+                    smoothed_values = tuple(received_lsl[name] for name in classes) if passthrough(config) else smoother.update(
                         tuple(received_lsl[name] for name in classes), sample_time
                     )
                     latest_smoothed_lsl = dict(zip(classes, smoothed_values))
@@ -865,16 +1231,16 @@ def run(
             if now < next_output_at:
                 time.sleep(max(0.0, min(next_input_at, next_output_at) - time.monotonic()))
                 continue
-            smoothed = latest_probabilities
+            smoothed = latest_probabilities if isinstance(policy, ProbabilityGraph) else state_scores(config, latest_probabilities)
             stale = not smoothed
             if policy is None:
-                action = (
-                    max(smoothed.items(), key=lambda item: item[1])[0]
-                    if smoothed and not stale
-                    else "idle"
-                )
+                action = direct_state(config, latest_probabilities)
             else:
                 action = policy.update(smoothed, time.monotonic(), stale=stale)
+            if state_callback is not None:
+                state_callback(action)
+            if stale or action == config.policy_config.get('safe_class', 'idle'):
+                action = 'idle'
             selected_output = outputs if action != "idle" else [idle_output]
             if action != "idle" and not any(item.signal == action for item in outputs):
                 selected_output = [idle_output]
@@ -888,6 +1254,7 @@ def run(
                             task=config.task,
                             source_id=source_id,
                             sequence=sequence,
+                            inputs=latest_probabilities,
                         ),
                         separators=(",", ":"),
                     )
@@ -906,8 +1273,6 @@ def run(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    from .presets import load_preset, preset_choices
-
     parser = argparse.ArgumentParser(
         description="EMG classification to BCIControlSignal state-machine bridge"
     )
@@ -915,8 +1280,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     source_group.add_argument("--config", type=Path, help="Load an existing JSON configuration file")
     source_group.add_argument(
         "--preset",
-        choices=preset_choices(),
-        help="Load a built-in mapping preset (arm_6class, drone_4class, glove_9class)",
+        choices=['arm_6class'], help=argparse.SUPPRESS,
     )
     parser.add_argument('--legacy-lsl',action='store_true',help='Use the original LSL flight-control bridge')
     parser.add_argument("--gui", action=argparse.BooleanOptionalAction, default=True)
@@ -929,8 +1293,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.config:
         config = BridgeConfig.load(args.config)
-    elif args.preset:
-        config = load_preset(args.preset)
     elif args.legacy_lsl:
         config = default_config()
     else:

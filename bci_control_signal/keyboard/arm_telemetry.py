@@ -190,7 +190,7 @@ def decode_telemetry(raw, source, task):
 
 
 class TelemetrySource:
-    def __init__(self, name, source, task):
+    def __init__(self, name, source, task, *, discover=True):
         self.samples = deque(maxlen=2000)
         self.gripper_samples = deque(maxlen=500)
         self.key_events = deque(maxlen=2000)
@@ -206,10 +206,12 @@ class TelemetrySource:
         self.authority = None
         self.simulation_target = None
         self.authority_epoch = 0
+        self.feedback_prefix = None
         self._control_sample = None
         self.closed = threading.Event()
         self.thread = threading.Thread(target=self._run, args=(name, source, task), daemon=True)
-        self.thread.start()
+        if discover:
+            self.thread.start()
 
     def snapshot(self):
         with self.lock:
@@ -254,6 +256,10 @@ class TelemetrySource:
         sims = [uid for uid, sid in endpoints.items() if sid.startswith('sim-')]
         selected = arms[0] if len(arms) == 1 else sims[0] if len(sims) == len(endpoints) == 1 else None
         with self.lock:
+            prefix = getattr(self, 'feedback_prefix', None)
+            if prefix:
+                relays = [uid for uid,sid in endpoints.items() if sid.startswith(prefix)]
+                selected = relays[0] if len(relays) == 1 else None
             if selected != self.authority:
                 self._reset_authority(selected)
             self.simulation_target = endpoints[selected] if selected in sims else None
