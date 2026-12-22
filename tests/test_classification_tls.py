@@ -16,18 +16,23 @@ from bci_control_signal.terminal_bindings import terminal_client as kit
 LABELS = 'idle|open_palm|fist|thumb|index_pinch|middle_pinch|ring_pinch|little_pinch'
 
 
-@pytest.mark.parametrize('diff,reason', [(-10001, '时间戳超前'), (80001, '时间戳过期')])
-def test_gamepad_timestamp_error_reports_measured_times(diff, reason):
+@pytest.mark.parametrize('multiplier', [1, 2, 5, 10])
+def test_gamepad_timestamp_error_reports_measured_times(multiplier, tmp_path):
+    from bci_control_signal.sm_bridge.bridge import BridgeConfig
     from bci_control_signal.sm_bridge.tls_runtime import _gamepad_timing
     stamp = 1800000000000000
-    with pytest.raises(ValueError) as error:
-        _gamepad_timing(stamp, stamp + diff, .08)
-    detail = str(error.value)
-    for field in (reason, f'检查时间={stamp + diff}', f'timestamp={stamp}',
-                  f'{diff/1000:+.3f} ms', '[-10.000, +80.000] ms'):
-        assert field in detail
-    for boundary in (-10000, 80000):
-        assert _gamepad_timing(stamp, stamp+boundary, .08)[1] == boundary/1e6
+    path = tmp_path / 'legacy.json'
+    path.write_text('{"latency_tolerance_ms": %d}' % (100 * multiplier))
+    window = BridgeConfig.load(path).latency_window_s
+    lo, hi = -10000 * multiplier, 200000 * multiplier
+    for diff, reason in ((lo-1, '时间戳超前'), (hi+1, '时间戳过期')):
+        with pytest.raises(ValueError) as error:
+            _gamepad_timing(stamp, stamp + diff, window)
+        for field in (reason, f'检查时间={stamp + diff}', f'timestamp={stamp}',
+                      f'{diff/1000:+.3f} ms', f'[{lo/1000:+.3f}, {hi/1000:+.3f}] ms'):
+            assert field in str(error.value)
+    for boundary in (lo, hi):
+        assert _gamepad_timing(stamp, stamp+boundary, window)[1] == boundary/1e6
 
 
 def test_continuous_value_is_not_probability_or_normalized():
@@ -97,8 +102,8 @@ def test_compact_and_legacy_distributions():
         frame([1], names)
 
 
-@pytest.mark.parametrize('gamepad', [False, True, 'xyz', 'classification'])
-def test_authorized_tls_to_realman_lease(tmp_path, monkeypatch, gamepad):
+@pytest.mark.parametrize(('gamepad','remap'), [(False,False),(True,False),('xyz',False),('xyz',True),('classification',False)])
+def test_authorized_tls_to_realman_lease(tmp_path, monkeypatch, gamepad, remap):
     arm = Path(__file__).resolve().parents[2] / 'bci-control-arm' / 'src'
     if not arm.is_dir(): pytest.skip('requires sibling bci-control-arm checkout')
     monkeypatch.syspath_prepend(str(arm))
@@ -133,6 +138,12 @@ def test_authorized_tls_to_realman_lease(tmp_path, monkeypatch, gamepad):
         if gamepad == 'xyz':
             cfg.mappings = []
             cfg.outputs = []
+            if remap:
+                apply_profile(cfg, 'gamepad_regression')
+                axis = {r.component:r for r in cfg.outputs}
+                axis['dx'].value_input = 'dy'
+                axis['dy'].enabled = False
+                axis['dz'].value_input = ''
         if gamepad == 'classification':
             cfg.mappings = []
             apply_profile(cfg, 'gamepad_classification')
@@ -222,11 +233,12 @@ def test_authorized_tls_to_realman_lease(tmp_path, monkeypatch, gamepad):
             if gamepad == 'xyz':
                 assert ('j7_ccw',) in seen and ('j7_cw',) in seen
                 assert ('gamepad_xyz',) in seen
-                assert lease.gamepad_xyz == pytest.approx((.5,-.375,-.2))
+                expected = (-.375,0.,0.) if remap else (.5,-.375,-.2)
+                assert lease.gamepad_xyz == pytest.approx(expected)
                 assert lease.gamepad_angular == (-.5,.25)
                 axes = ('dx','dy','dz','dtheta','dphi')
                 vectors = [tuple(row[k] for k in axes) for row in displayed if 'dx' in row]
-                assert any(v == pytest.approx((.5,-.375,-.2,-.5,.25)) for v in vectors)
+                assert any(v == pytest.approx((*expected,-.5,.25)) for v in vectors)
                 assert vectors[-1] == (0.,)*5
             elif gamepad == 'classification':
                 assert ('forward',) in seen and ('yaw_left',) in seen

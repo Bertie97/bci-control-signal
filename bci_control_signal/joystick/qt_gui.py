@@ -701,7 +701,11 @@ class JoystickWindow(Window):
                 if self.source_tls.output_mode.currentData():
                     labels = regression.LABELS if self.gamepad else ('dx','dy','click')
                     if self.gamepad:
-                        self._regression = regression.GamepadRegression()
+                        if self._task_name.startswith('quadrotor'):
+                            self._regression = regression.DroneRegression()
+                            labels = self._regression.labels
+                        else:
+                            self._regression = regression.GamepadRegression()
                 self._manual_source = self.source_tls.start('manual-gamepad' if self.gamepad else 'manual-joystick', labels=labels)
                 if not self._manual_source:
                     return
@@ -822,7 +826,7 @@ class JoystickWindow(Window):
         self._usb.reconnect()
         self.gyro_plot.sample(None, None, time.monotonic())
         if hasattr(self, '_regression'):
-            self._regression = regression.GamepadRegression()
+            self._regression = type(self._regression)()
         self._tick()
 
     def _tick(self) -> None:

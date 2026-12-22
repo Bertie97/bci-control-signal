@@ -13,12 +13,12 @@ def test_tls_error_detail_listener_lock_and_tolerance(tmp_path):
         ui.connection_status = 'publish_blocked', detail
         ui.render_connection()
         assert detail not in ui.status.text() and detail in ui.status.toolTip()
-        assert ui.tolerance_box.currentData() == 200
-        assert [ui.tolerance_box.itemData(i) for i in range(4)] == [100,200,500,1000]
+        assert ui.tolerance_box.currentData() == 2
+        assert [ui.tolerance_box.itemText(i) for i in range(4)] == ['x1','x2','x5','x10']
         ui.tolerance_box.activated.emit(2)
         path = tmp_path/'bridge.json'
         cfg.save(path)
-        assert cfg.load(path).latency_tolerance_ms == 500
+        assert cfg.load(path).latency_multiplier == 5
         ui.listener = ui.worker = object()
         ui.refresh()
         assert not ui.header_start.isEnabled()
@@ -109,7 +109,7 @@ def test_operator_workflows_and_certificate_isolation(tmp_path, monkeypatch):
         tree.topLevelItem(0).setCheckState(0, Qt.CheckState.Checked)
         app.processEvents()
         assert tree.topLevelItem(0).text(2).startswith('LSL')
-        ui.choose('policy_type', 'none'); assert ui.graph_box.isHidden()
+        ui.choose('policy_type', 'none'); assert not ui.graph_box.isHidden()
         ui.choose('policy_type', 'classification_state_machine'); assert not ui.graph_box.isHidden()
         ui.graph.layout_timer.stop()
         app.processEvents()
@@ -234,11 +234,9 @@ def test_select_upstream_source_loads_dynamic_classes(monkeypatch):
     try:
         assert ui.select_source.isVisible()
         assert not ui.select_source.isEnabled()
-        from bci_control_arm.actions.catalog import load, paired_fields
-        expected = set(paired_fields(load()))
-        assert set(ui.protocol_catalog) == expected
+        assert not ui.edit_catalog()
         ui.apply_config(default_tls_config())
-        assert set(ui.protocol_catalog) == expected
+        assert not ui.edit_catalog()
         assert '选取数据源' in ui.select_source.text()
         stream = UpstreamStreamInfo(
             stream_session=b'1' * 16,

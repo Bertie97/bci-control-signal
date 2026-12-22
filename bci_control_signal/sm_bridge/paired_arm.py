@@ -65,8 +65,40 @@ def probe_pairing(config, timeout):
         return False, str(exc)
 
 
+class SetupCatalog:
+    """Use the paired arm port before publishing; never keep a control lease open."""
+    def __init__(self, options):
+        from types import SimpleNamespace
+        self.args = SimpleNamespace(**(vars(options) | dict(discover_fields=True,
+                                    arm_password=getattr(options, 'arm_password', ''))))
+
+    def request(self, op, **kwargs):
+        import uuid
+        rid = uuid.uuid4().hex
+        raw = json.dumps(dict(op=op, id=rid, **kwargs), ensure_ascii=False)
+        if len(raw.encode()) > 12000:
+            raise ValueError('动作修改超出控制帧容量')
+        channel = ArmChannel(self.args, catalog_only=(op == 'fields'))
+        try:
+            if op == 'fields':
+                return {'fields': {k:channel.descriptions.get(k, {}) for k in channel.fields}}
+            if not channel.catalog_editor:
+                raise ValueError('下游动作目录只读')
+            batch = channel.send('IDLE', catalog_edit=raw)
+            for item in batch:
+                reply = json.loads(item)
+                if reply.get('event') == 'catalog_status' and reply.get('id') == rid:
+                    if 'error' in reply:
+                        raise ValueError(reply['error'])
+                    return reply
+            raise PairingError('机械臂未返回动作库回执，请确认接收端支持动作库修改')
+        finally:
+            channel.sock.close()
+
+
 class ArmChannel:
-    def __init__(self, args):
+    def __init__(self, args, *, catalog_only=False):
+        self.catalog_only = catalog_only
         self.sock, self.session = _connect(
             PeripheralMTLSConfig(
                 host=args.arm_host,
@@ -75,11 +107,12 @@ class ArmChannel:
                 cert_path=args.arm_cert,
                 key_path=args.arm_key,
                 password=args.arm_password or '',
-            ), 3.0, getattr(args, 'require_manual_rates', False), getattr(args, 'discover_fields', False)
+            ), 3.0, not catalog_only and getattr(args, 'require_manual_rates', False), getattr(args, 'discover_fields', False)
         )
         self.fence_revision = None
         self.fields = ()
         self.descriptions = {}
+        self.catalog_editor = None
         if getattr(args, 'discover_fields', False) or self.sock.selected_alpn_protocol() == 'sm-pair/6':
             try:
                 size, = struct.unpack('!I', _exact(self.sock, 4))
@@ -88,21 +121,36 @@ class ArmChannel:
                 fields = json.loads(_exact(self.sock, size))
                 if self.sock.selected_alpn_protocol() == 'sm-pair/6':
                     rev = fields.get('fence_revision') if isinstance(fields, dict) else None
-                    if not isinstance(rev,str) or len(rev)!=64 or any(c not in '0123456789abcdef' for c in rev):
-                        raise PairingError('Invalid arm fence revision')
-                    self.fence_revision, fields = rev, fields.get('fields')
-                elif getattr(args,'require_fence_revision',False):
-                    raise PairingError('下游未声明本地围栏版本，请更新机械臂接收端')
+                    if isinstance(rev,str) and len(rev)==64 and all(c in '0123456789abcdef' for c in rev):
+                        self.fence_revision = rev
+                    elif not catalog_only:
+                        raise PairingError('机械臂未声明有效的本地围栏版本，无法发布')
+                    fields = fields.get('fields') if isinstance(fields, dict) else None
                 if self.sock.selected_alpn_protocol() in ('sm-pair/6','sm-pair/5','sm-pair/4'):
                     if not isinstance(fields, dict) or not all(isinstance(d,dict) and isinstance(d.get('preview'),str) for d in fields.values()):
                         raise PairingError('Invalid action descriptions')
                     self.descriptions = fields
+                    capability = fields.get('IDLE', {}).get('catalog', {})
+                    if not isinstance(capability, dict):
+                        raise PairingError('Invalid catalog capabilities')
+                    if self.fence_revision:
+                        self.catalog_editor = capability.get('catalog_editor')
+                    for description in fields.values():
+                        axes = description.get('axes', [])
+                        if not isinstance(axes, list) or not all(isinstance(k,str) for k in axes):
+                            raise PairingError('Invalid catalog axes')
                     fields = list(fields)
                 if (not isinstance(fields, list) or not 2 <= len(fields) <= 256 or 'IDLE' not in fields
                         or any(not isinstance(f, str) or not 0 < len(f.strip()) <= 128 for f in fields)
                         or len(set(fields)) != len(fields)):
                     raise PairingError('Invalid downstream field catalog')
                 self.fields = tuple(fields) if getattr(args, 'discover_fields', False) else ()
+                if not catalog_only and getattr(args, 'require_motion_contract', False) and not self.fence_revision:
+                    contract = self.descriptions.get('IDLE', {}).get('catalog', {}).get('motion_contract')
+                    if contract == 'fenced-arm-v1':
+                        raise PairingError('机械臂未声明有效的本地围栏版本，无法发布')
+                    if contract != 'paired-classification-v1':
+                        raise PairingError('下游未声明受支持的运动协议，无法发布')
             except BaseException:
                 self.sock.close()
                 raise
@@ -110,7 +158,9 @@ class ArmChannel:
         self.duplex = self.sock.selected_alpn_protocol() in ('sm-pair/5','sm-pair/6')
         self.last_rates = self.last_source = None
 
-    def send(self, command, *, manual_rates=None, source_id=None, parameter=None, request_id=None, speed_percent=None, xyz=None, angular=None, catalog_edit=None):
+    def send(self, command, *, manual_rates=None, source_id=None, parameter=None, request_id=None, speed_percent=None, xyz=None, angular=None, catalog_edit=None, drone_xyz=None):
+        if getattr(self, 'catalog_only', False):
+            raise ValueError('只读目录连接不能发布指令')
         names = ARM_ACTION_NAMES
         requested = command if isinstance(command, Mapping) else [str(command)]
         dynamic = [key for key in requested if key.startswith('action:')]
@@ -151,6 +201,11 @@ class ArmChannel:
             if command != 'gamepad_xyz' or len(xyz) != 3 or not all(map(math.isfinite, xyz)) or math.hypot(*xyz) > 1.00001:
                 raise ValueError('invalid gamepad translation')
             sample.continuous_values.extend(xyz)
+        if drone_xyz is not None:
+            if (command not in ('drone_xyz','yaw_left','yaw_right') or len(drone_xyz) != 3
+                    or not all(map(math.isfinite, drone_xyz)) or math.hypot(*drone_xyz) > 1.00001):
+                raise ValueError('invalid drone translation')
+            sample.continuous_values.extend(drone_xyz)
         if angular is not None:
             if (xyz is None or len(angular) != 2 or not all(map(math.isfinite, angular))
                     or math.hypot(*angular) > 1.00001):
@@ -186,6 +241,7 @@ class ArmChannel:
 
     def close(self):
         try:
-            self.send('IDLE', manual_rates=self.last_rates, source_id=self.last_source)
+            if not self.catalog_only:
+                self.send('IDLE', manual_rates=self.last_rates, source_id=self.last_source)
         finally:
             self.sock.close()

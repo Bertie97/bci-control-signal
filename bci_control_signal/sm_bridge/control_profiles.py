@@ -16,6 +16,18 @@ GAMEPAD_COMMANDS = {
     'l2':'gripper_jog_open', 'r2':'gripper_jog_close',
 }
 
+DRONE_DIRECTIONS = ('forward','backward','left','right','ascend','descend','yaw_left','yaw_right')
+
+
+def migrate_drone_directions(cfg):
+    policy = cfg.policy_config
+    if policy.get('profile') != 'drone_classification' or policy.get('direction_version'):
+        return
+    inputs = policy.setdefault('state_inputs', {})
+    for direction in DRONE_DIRECTIONS:
+        inputs.setdefault(direction, direction)
+    policy['direction_version'] = 1
+
 
 def migrate_gamepad_graph(cfg):
     p = cfg.policy_config
@@ -52,7 +64,7 @@ def sync_input_profile(cfg):
 
 
 def apply_profile(cfg, name):
-    from .bridge import ActionMapping, BridgeConfig, OutputSignal
+    from .bridge import ActionMapping, BridgeConfig, OutputSignal, regression_outputs
     if name == 'gamepad_classification':
         from ..joystick.gamepad_widget import GAMEPAD_FIELDS
         cfg.policy_type = 'classification_state_machine'
@@ -68,21 +80,30 @@ def apply_profile(cfg, name):
                                  regression_filter='pass', state_inputs={k:k for k in BUTTONS})
         cfg.outputs = []
         migrate_gamepad_graph(cfg)
+        cfg.outputs.extend(regression_outputs(cfg))
         return
     if name in ('drone_classification', 'drone_regression'):
-        labels = ('idle', 'forward', 'yaw_left', 'yaw_right')
-        cfg.outputs = [OutputSignal('forward', 'forward', 1.0, ['forward'], automatic=True),
-                       OutputSignal('yaw_left', 'yaw_left', 1.0, ['yaw_left'], automatic=True),
-                       OutputSignal('yaw_right', 'yaw_right', 1.0, ['yaw_right'], automatic=True)]
+        labels = ('idle', *DRONE_DIRECTIONS)
+        cfg.outputs = [OutputSignal(k,k,1.,[k],automatic=True) for k in DRONE_DIRECTIONS]
         cfg.policy_config = dict(BridgeConfig().policy_config, profile=name, graph_enabled=False,
                                  state_inputs={label: label for label in labels})
         if name == 'drone_regression':
-            cfg.policy_config.update(input_kind='mixed', classification_fields=['idle'],
-                                     regression_fields=['forward', 'yaw_left', 'yaw_right'],
-                                     regression_filter='pass')
-            cfg.policy_type = 'none'
+            labels = ('idle', 'land', 'takeoff', 'yaw_left', 'yaw_right')
+            edges = []
+            for key in labels[1:]:
+                for a,b,rule in [('idle',key,condition(window=0.)),
+                                 (key,'idle',condition('P_source','<',.4,0.))]:
+                    edges.append(dict(source=a,target=b,condition_config={'conditions':[rule]},condition=describe([rule])))
+            cfg.policy_config.update(input_kind='mixed', classification_fields=list(labels),
+                                     regression_fields=['dx','dy','dz'], graph_enabled=True,
+                                     state_inputs={k:k for k in labels}, transitions=edges,
+                                     graph_edited=True, regression_filter='pass')
+            cfg.outputs = [OutputSignal(k,k,1.,[k],automatic=True) for k in labels[1:]]
+            cfg.outputs.extend(regression_outputs(cfg))
+            cfg.policy_type = 'classification_state_machine'
         else:
             cfg.policy_type = 'classification_state_machine'
+            migrate_drone_directions(cfg)
         return
     if name == 'input':
         cfg.policy_type = 'classification_state_machine'
@@ -124,6 +145,12 @@ def apply_profile(cfg, name):
     migrate_claw(cfg)
 
 
+class InputMismatch(ValueError):
+    def __init__(self, message, fields):
+        super().__init__(message)
+        self.fields = list(dict.fromkeys(fields))
+
+
 def validate_profile(cfg, labels=None):
     migrate_gamepad_graph(cfg)
     migrate_sweeps(cfg)
@@ -133,19 +160,23 @@ def validate_profile(cfg, labels=None):
         return
     if p['profile'] == 'gamepad_classification':
         if labels is not None and ('idle' not in labels or not set(labels).intersection(GAMEPAD_COMMANDS)):
-            raise ValueError('实体手柄分类版需要 idle 和手柄方向或按键分类')
+            raise InputMismatch('实体手柄分类版需要 idle 和手柄方向或按键分类', ('idle', *GAMEPAD_COMMANDS))
         return
     if p['profile'] in ('drone_classification', 'drone_regression'):
-        if labels is not None and p['profile'] == 'drone_classification' and not {'idle','forward','yaw_left','yaw_right'} <= set(labels):
-            raise ValueError('无人机分类预设需要 idle、forward、yaw_left 和 yaw_right')
+        if labels is not None and p['profile'] == 'drone_classification':
+            pairs = p.get('state_inputs', {k:k for k in ('idle', *DRONE_DIRECTIONS)})
+            available = set(labels) - {''}
+            idle = pairs.get('idle')
+            if idle not in available or not any(pairs.get(k) in available - {idle} for k in DRONE_DIRECTIONS):
+                raise InputMismatch('无人机分类预设需要 idle 和至少一个运动方向', [pairs[k] for k in ('idle', *DRONE_DIRECTIONS) if pairs.get(k)])
         return
     if p['profile'] == 'input':
         if labels is not None and 'idle' not in labels:
-            raise ValueError('图与输出预设需要 idle 输入态')
+            raise InputMismatch('图与输出预设需要 idle 输入态', ('idle', *labels))
         return
     if labels is not None and set(labels) != FIVE_INPUTS:
         missing, extra = FIVE_INPUTS-set(labels), set(labels)-FIVE_INPUTS
-        raise ValueError('预设输入不匹配：缺少 '+(', '.join(sorted(missing)) or '无')+'；多出 '+(', '.join(sorted(extra)) or '无'))
+        raise InputMismatch('预设输入不匹配：缺少 '+(', '.join(sorted(missing)) or '无')+'；多出 '+(', '.join(sorted(extra)) or '无'), sorted(FIVE_INPUTS))
     if p['profile'] == 'claw':
         if cfg.policy_type != 'classification_state_machine' or not p.get('graph_enabled', True) or not p.get('enter_threshold'):
             raise ValueError('抓娃娃预设需要启用概率图，不能透传')

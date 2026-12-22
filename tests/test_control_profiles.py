@@ -5,6 +5,45 @@ from bci_control_signal.sm_bridge.control_profiles import apply_profile, validat
 from bci_control_signal.sm_bridge.evidence import FIVE_INPUTS
 
 
+@pytest.mark.parametrize('profile,state,target', [
+    ('input','forward','forward'), ('five','j7_sweep','action:j7_sweep'),
+    ('claw','lift','action:lift'), ('gamepad_classification','left_stick_up','control:forward'),
+    ('gamepad_regression','x','control:j7_ccw'), ('drone_classification','forward','forward'),
+    ('drone_regression','yaw_right','yaw_right'),
+])
+def test_preset_preview_and_downstream_resolution(profile, state, target):
+    from types import SimpleNamespace
+    from bci_control_signal.sm_bridge.bridge import sync_outputs
+    from bci_control_signal.sm_bridge.qt_gui import BridgeGUI
+
+    cfg = BridgeConfig(task='arm_five')
+    if profile == 'input':
+        cfg.mappings = [ActionMapping(state,'left',state)]
+    apply_profile(cfg, profile)
+    catalog = BridgeGUI.edit_catalog(SimpleNamespace(protocol_catalog={}, live_sources=None, tls_mode=True))
+    for _ in range(2):
+        sync_outputs(cfg, catalog, preview=True)
+        row = next(o for o in cfg.outputs if o.signal == state)
+        assert row.action == target
+    sync_outputs(cfg, {'renamed': ('renamed', 1.)}, {target:'renamed'}, preview=True)
+    assert row.action == 'renamed'
+    sync_outputs(cfg, {})
+    assert not row.action
+    row.automatic = False
+    sync_outputs(cfg, catalog, preview=True)
+    assert not row.action
+
+
+def test_drone_validates_bound_input_labels():
+    cfg = BridgeConfig()
+    apply_profile(cfg, 'drone_classification')
+    cfg.policy_config['state_inputs'] = {'idle':'idle', 'forward':'dpad_up', 'yaw_left':'dpad_left'}
+    validate_profile(cfg, ['idle', 'dpad_up'])
+    for labels in (['idle'], ['idle', 'forward'], ['dpad_left']):
+        with pytest.raises(ValueError, match='无人机分类预设'):
+            validate_profile(cfg, labels)
+
+
 def test_input_profile_mirrors_classes_and_strict_window_rules():
     from bci_control_signal.sm_bridge.bridge import sync_outputs
     cfg = BridgeConfig(mappings=[ActionMapping(k,'left',k) for k in ('idle','reach','release')])

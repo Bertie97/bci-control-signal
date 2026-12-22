@@ -60,8 +60,8 @@ from .bridge import (
 from .monitor import LSLValueMonitor, StreamSpec
 from .layout import layout_iteration, symmetric_positions
 from .qt_mapping import MappingDialog
-from .control_profiles import NAMES, apply_profile, validate_profile, migrate_claw, migrate_gamepad_graph
-from .bridge import LATENCY_TOLERANCES_MS
+from .control_profiles import NAMES, InputMismatch, apply_profile, validate_profile, migrate_claw, migrate_gamepad_graph, migrate_drone_directions
+from .bridge import LATENCY_MULTIPLIERS
 from .sources import load_output_protocol, resolve_output_protocol_path
 
 SMOOTH = {
@@ -201,6 +201,11 @@ class Graph(QWidget):
         h = self.height()
         self.centers.clear()
         self.regions.clear()
+        if c.policy_type != 'classification_state_machine' or not names:
+            self.layout_timer.stop()
+            self.layout_signature = None
+            self.selected = None
+            return
         edges = self.edges()
         degree = dict.fromkeys(names, 0)
         for edge in edges:
@@ -838,13 +843,13 @@ class BridgeGUI(Window):
         tolerance_label = QLabel()
         self.bindings.append((tolerance_label.setText, ('发布延时容差', 'Publish latency tolerance')))
         self.tolerance_box = RoundedComboBox()
-        for ms in LATENCY_TOLERANCES_MS:
-            self.tolerance_box.addItem('1 s' if ms == 1000 else f'{ms} ms', ms)
+        for multiplier in LATENCY_MULTIPLIERS:
+            self.tolerance_box.addItem(f'x{multiplier}', multiplier)
         row = opt.rowCount()
         opt.addWidget(tolerance_label, row, 0); opt.addWidget(self.tolerance_box, row, 1)
         self.tolerance_label = tolerance_label
         self.editables.append(self.tolerance_box)
-        self.tolerance_box.activated.connect(lambda i: self.choose('latency_tolerance_ms', self.tolerance_box.itemData(i)))
+        self.tolerance_box.activated.connect(lambda i: self.choose('latency_multiplier', self.tolerance_box.itemData(i)))
         self.typed_fields = {}
         if self.tls_mode:
             for key, names in [('classification_fields', ('分类字段', 'Classification fields')),
@@ -1156,7 +1161,7 @@ class BridgeGUI(Window):
         self.refresh()
 
     def update_selection(self, side):
-        enabled = not self.worker and bool(self.lists[side].selectedItems())
+        enabled = (not self.worker or (side and self.downstream_connected())) and bool(self.lists[side].selectedItems())
         for button in self.selection_buttons[side]:
             button.setEnabled(enabled)
 
@@ -1180,6 +1185,7 @@ class BridgeGUI(Window):
                     self.config.outputs = [OutputSignal(**o) for o in snapshot['outputs']]
                     self.config.policy_config = policy
                     migrate_gamepad_graph(self.config)
+                    migrate_drone_directions(self.config)
             except (KeyError,ValueError,TypeError):
                 pass
 
@@ -1228,7 +1234,7 @@ class BridgeGUI(Window):
         profile = self.config.policy_config.get('profile','')
         self.profiles.setCurrentIndex(self.profiles.findData(profile))
         self.profiles.setVisible(self.tls_mode)
-        sync_outputs(self.config, self.protocol_catalog, {d['executor_field']:k for k,d in self.descriptions.items() if 'executor_field' in d})
+        sync_outputs(self.config, self.edit_catalog(), {d['executor_field']:k for k,d in self.descriptions.items() if 'executor_field' in d}, preview=self.tls_mode)
         if self.selected_upstream_stream is not None:
             src_name = (
                 self.selected_upstream_stream.source_id
@@ -1299,13 +1305,14 @@ class BridgeGUI(Window):
                     ("启用", "Enabled")[self.en],
                     *((('状态', 'State')[self.en], ('输出动作名', 'Output action')[self.en]) if side else (('信号', 'Signal')[self.en],)),
                     ("配置", "Configuration")[self.en],
-                    *([('对应输入态','Input state')[self.en]] if side else []),
+                    *([('对应输入','Input source')[self.en]] if side else []),
                 ]
             )
             for x in items:
                 mode = getattr(x, "input_mode", "")
                 if side:
-                    detail = self.preview_action(x.action, x) if x.action else '—'
+                    detail = (f'{x.value_input or "—"} → {x.action} ({x.component})' if x.component else
+                              self.preview_action(x.action, x) if x.action else '—')
                 elif self.tls_mode and mode!='disabled':
                     detail=f'TLS · {x.stream_name or "?"} · {x.input_value or x.signal}'
                 elif mode == "lsl":
@@ -1322,12 +1329,22 @@ class BridgeGUI(Window):
                 if side:
                     item.setToolTip(3, detail)
                     binding = RoundedComboBox()
-                    binding.addItem(('中间态','Intermediate')[self.en], '')
-                    for m in self.config.mappings:
-                        binding.addItem(m.signal, m.signal)
-                    binding.setCurrentIndex(max(0,binding.findData(state_inputs(self.config).get(x.signal))))
+                    if x.component:
+                        binding.addItem(('未绑定','Unbound')[self.en], '')
+                        axes = self.config.policy_config.get('regression_fields', ())
+                        choices = [m.signal for m in self.config.mappings if (m.input_value or m.signal) in axes]
+                        for name in dict.fromkeys([*(choices or axes), x.value_input]):
+                            if name:
+                                binding.addItem(name, name)
+                        binding.setCurrentIndex(binding.findData(x.value_input))
+                        binding.currentIndexChanged.connect(lambda _, r=x, b=binding: self.bind_component(r, b.currentData()))
+                    else:
+                        binding.addItem(('中间态','Intermediate')[self.en], '')
+                        for m in self.config.mappings:
+                            binding.addItem(m.signal, m.signal)
+                        binding.setCurrentIndex(max(0,binding.findData(state_inputs(self.config).get(x.signal))))
+                        binding.currentIndexChanged.connect(lambda _, s=x.signal, b=binding: self.bind_state(s,b.currentData()))
                     binding.setEnabled(not self.worker)
-                    binding.currentIndexChanged.connect(lambda _, s=x.signal, b=binding: self.bind_state(s,b.currentData()))
                     lst.setItemWidget(item, 4, binding)
                 if not self.worker:
                     item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
@@ -1363,7 +1380,7 @@ class BridgeGUI(Window):
         self.feedback_switch.setVisible(self.tls_mode)
         self.tolerance_label.setVisible(self.tls_mode)
         self.tolerance_box.setVisible(self.tls_mode)
-        self.tolerance_box.setCurrentIndex(self.tolerance_box.findData(self.config.latency_tolerance_ms))
+        self.tolerance_box.setCurrentIndex(self.tolerance_box.findData(self.config.latency_multiplier))
         for key, field in self.typed_fields.items():
             if not field.hasFocus():
                 field.setText(', '.join(self.config.policy_config.get(key, ())))
@@ -1376,10 +1393,10 @@ class BridgeGUI(Window):
             self.certificates.setEnabled(not self.worker)
         for side in range(2):
             self.update_selection(side)
-        self.graph_box.setVisible(self.config.policy_type == "classification_state_machine")
+        self.graph_box.setVisible(True)
         self.graph_switch.setChecked(self.config.policy_config.get('graph_enabled', True))
         self.update_direct_warning()
-        self.graph.setEnabled(self.graph_switch.isChecked())
+        self.graph.setEnabled(not self.worker)
         self.graph.update()
         self.rebuild_fields()
         if not self.worker:
@@ -1390,6 +1407,10 @@ class BridgeGUI(Window):
         conflicts = ambiguous_inputs(self.config) if no_mode or passthrough(self.config) or self.config.policy_type == 'none' else []
         self.direct_warning.setVisible(bool(conflicts))
         self.direct_warning.setText(('透传已阻断：输入对应多个输出状态：','Passthrough blocked: ambiguous inputs: ')[self.en] + ', '.join(conflicts))
+
+    def bind_component(self, row, source):
+        row.value_input = source
+        self.refresh()
 
     def bind_state(self, state, source):
         self.graph.edges()
@@ -1571,9 +1592,42 @@ class BridgeGUI(Window):
             )
             self.refresh()
 
+    def edit_catalog(self):
+        if self.tls_mode and self.live_sources:
+            return {k:(k,1.) for k in self.live_sources.fields}
+        return {} if self.tls_mode else self.protocol_catalog
+
+    def catalog_label(self, label, action):
+        details = self.live_sources.descriptions if self.downstream_connected() else self.descriptions
+        detail = details.get(action, {})
+        title = detail.get('name')
+        text = f'{title} ({action})' if title else label if action.startswith('action:') else action
+        axes = detail.get('axes')
+        return f"{text} ({', '.join(axes)})" if axes else text
+
     def edit_row(self, side, mode):
-        if self.worker:
+        if side and mode == 'edit':
+            tree = self.lists[side]
+            index = tree.indexOfTopLevelItem(tree.currentItem())
+            if index >= 0 and self.config.outputs[index].component:
+                if not self.worker:
+                    tree.itemWidget(tree.currentItem(), 4).showPopup()
+                return
+        live_edit = side and mode == 'edit' and self.downstream_connected()
+        if self.worker and not live_edit:
             return
+        catalog = None
+        if side and mode == 'edit' and self.tls_mode and not live_edit:
+            try:
+                client = self.arm_catalog_client()
+                if client is None:
+                    return
+                reply = client.request('fields')
+                self.descriptions = reply['fields']
+                catalog = {key: (key, 1.) for key in self.descriptions}
+            except (ValueError, OSError, KeyError) as exc:
+                QMessageBox.warning(self, '下游输出映射', str(exc))
+                return
         if side:
             if mode != 'edit':
                 return
@@ -1582,8 +1636,14 @@ class BridgeGUI(Window):
                     _, _, self.protocol_catalog = load_output_protocol(self.config.output_protocol_path)
                 except (OSError, ValueError):
                     self.protocol_catalog = {}
-            if not self.protocol_catalog and mode != 'delete':
-                return
+        if live_edit:
+            self.descriptions = self.live_sources.descriptions
+        if catalog is None:
+            catalog = self.edit_catalog()
+        if side and not catalog:
+            if self.tls_mode:
+                self.report.emit('尚未收到下游动作目录，请先连接外设运动通道')
+            return
         rows = self.config.outputs if side else self.config.mappings
         lst = self.lists[side]
         idx = lst.indexOfTopLevelItem(lst.currentItem())
@@ -1619,12 +1679,14 @@ class BridgeGUI(Window):
                 row.input_value = label.strip()
                 self.refresh()
             return
-        dlg = MappingDialog(self, rows[idx], side, self.protocol_catalog, self.en)
+        dlg = MappingDialog(self, rows[idx], side, catalog, self.en)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             rows[idx] = dlg.item
             if dlg.rate:
                 self.config.input_rate_hz = self.config.output_rate_hz = dlg.rate
             self.refresh()
+            if live_edit:
+                self.report.emit('输出映射已更新，下次启动发布时生效')
 
     def preview_action(self, action, row=None):
         definition = self.descriptions.get(action, {})
@@ -1641,13 +1703,27 @@ class BridgeGUI(Window):
             text += ' · ' + (f'输入[{row.value_input}]' if row.value_input else f'{row.value:g}')
         return text
 
-    def show_library(self):
-        from ..keyboard.qt_arm import Library
+    def downstream_connected(self):
+        return bool(self.tls_mode and self.worker and self.live_sources and self.live_sources.fields)
+
+    def arm_catalog_connected(self):
+        return self.downstream_connected() and self.live_sources.catalog_editor == 'arm-actions-v1'
+
+    def arm_catalog_client(self):
         from ..actions.remote import RemoteCatalog
+        if not self.worker:
+            from .paired_arm import SetupCatalog
+            from .tls_settings import options_for
+            options = self.tls_options[0] if self.tls_options else options_for(self.config.tls)
+            if not all(getattr(options, k, None) for k in ('arm_key','arm_cert','arm_ca')):
+                self.report.emit('缺少下游 mTLS 配置，请在「TLS 证书」面板中配置外设连接')
+                return None
+            elif not self.tls_options:
+                options.arm_password = ''
+            return SetupCatalog(options)
         sources = self.live_sources
-        if not self.worker or not sources or not sources.fields:
-            self.report.emit('请先连接下游机械臂运动通道，再打开动作库')
-            return
+        if not self.arm_catalog_connected():
+            raise ValueError('请先连接下游机械臂运动通道')
         worker = self.worker
         def send_edit(raw):
             if self.worker is not worker or self.live_sources is not sources:
@@ -1655,14 +1731,39 @@ class BridgeGUI(Window):
             if len(raw.encode()) > 12000:
                 raise ValueError('动作修改超出控制帧容量')
             sources.catalog_edit = (monotonic() + 1., raw)
-        remote = RemoteCatalog(send_edit, sources.catalog_replies)
+        return RemoteCatalog(send_edit, sources.catalog_replies)
+
+    def show_library(self):
+        if not self.downstream_connected():
+            self.report.emit('下游外设未连接，请在「TLS 证书」面板确认配置并连接后再打开动作库')
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle(('下游动作目录', 'Downstream actions')[self.en])
+        layout = QVBoxLayout(dlg)
+        fields = QListWidget()
+        fields.addItems([self.catalog_label(k, action) for k,(action, _) in self.edit_catalog().items()])
+        layout.addWidget(fields)
+        if self.arm_catalog_connected():
+            manage = QPushButton(('编辑动作库', 'Edit library')[self.en])
+            layout.addWidget(manage)
+            manage.clicked.connect(dlg.accept)
+        edit = dlg.exec() == QDialog.DialogCode.Accepted
+        dlg.deleteLater()
+        if edit and self.arm_catalog_connected():
+            self.edit_library()
+
+    def edit_library(self):
+        from ..keyboard.qt_arm import Library
         dlg = Library(self,source=self)
         dlg.set_language('en' if self.en else 'zh')
         try:
-            dlg.fetch(remote)
+            client = self.arm_catalog_client()
+            if client is None:
+                return
+            dlg.fetch(client)
             dlg.exec()
         except (OSError, ValueError, KeyError) as exc:
-            QMessageBox.warning(self, '机械臂动作库', str(exc))
+            self.report.emit(f'读取下游动作库失败：{exc}')
         finally:
             dlg.deleteLater()
 
@@ -1949,6 +2050,63 @@ class BridgeGUI(Window):
             lambda phase: self.connection.emit('listening', phase)))
         self.refresh()
 
+    def resolve_profile_inputs(self, cfg, stream):
+        rows = {m.input_value or m.signal: m for m in cfg.mappings
+                if m.input_mode != 'disabled' and (m.input_value or m.signal) in stream.action_names}
+        try:
+            validate_profile(cfg, [m.signal for m in rows.values()])
+            return True
+        except InputMismatch as exc:
+            fields = exc.fields
+        dlg = QDialog(self)
+        dlg.setWindowTitle(('匹配预设输入', 'Match preset inputs')[self.en])
+        layout = QVBoxLayout(dlg)
+        grid = QGridLayout()
+        layout.addLayout(grid)
+        grid.addWidget(QLabel(('预设字段', 'Preset field')[self.en]), 0, 0)
+        grid.addWidget(QLabel(('实际输入字段', 'Actual input field')[self.en]), 0, 1)
+        boxes = {}
+        for i, field in enumerate(fields, 1):
+            box = RoundedComboBox()
+            box.addItem(('未选择', 'Unassigned')[self.en], None)
+            for key in rows:
+                box.addItem(key, key)
+            default = next((k for k, m in rows.items() if m.signal == field), field)
+            box.setCurrentIndex(max(0, box.findData(default)))
+            boxes[field] = box
+            grid.addWidget(QLabel(field), i, 0)
+            grid.addWidget(box, i, 1)
+        hint = QLabel()
+        layout.addWidget(hint)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        layout.addWidget(buttons)
+        def selection():
+            return {field: box.currentData() for field, box in boxes.items() if box.currentData()}
+        def check():
+            chosen = selection()
+            try:
+                if len(set(chosen.values())) != len(chosen):
+                    raise ValueError(('同一实际字段只能选择一次', 'Select each actual field at most once')[self.en])
+                validate_profile(cfg, list(chosen))
+                message = ''
+            except ValueError as exc:
+                message = str(exc)
+            hint.setText(message)
+            buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(not message)
+        for box in boxes.values():
+            box.currentIndexChanged.connect(check)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        check()
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return False
+        cfg.mappings = []
+        for field, key in selection().items():
+            row = copy.deepcopy(rows[key])
+            row.signal, row.input_value = field, key
+            cfg.mappings.append(row)
+        return True
+
     def start_stop(self):
         if self.worker:
             self.stop_reason = '操作员点击停止'
@@ -1963,7 +2121,8 @@ class BridgeGUI(Window):
         cfg = copy.deepcopy(self.config)
         try:
             if self.selected_upstream_stream and not self.selected_upstream_stream.is_value:
-                validate_profile(cfg, [m.signal for m in cfg.mappings if m.input_mode!='disabled'] if cfg.mappings else None)
+                if not self.resolve_profile_inputs(cfg, self.selected_upstream_stream):
+                    return
         except ValueError as exc:
             QMessageBox.warning(self,'预设配置',str(exc))
             return

@@ -425,6 +425,8 @@ def load_config(task: str) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Keyboard control publisher for BCI tasks")
+    parser.add_argument('--smbridge-auto-takeoff', action='store_true',
+                        help='Authorize fresh paired SMbridge takeoff requests in this drone control session')
     parser.add_argument("--task", default="quadrotor_hover")
     parser.add_argument('--choose-peripheral', action='store_true', help='Select the destination NODE before publishing to SMbridge')
     parser.add_argument(
@@ -1727,6 +1729,17 @@ def main() -> None:
                 last_command_integration_at = now
             if runtime_heartbeat.battery is not None:
                 battery_percent = round(runtime_heartbeat.battery)
+        if (args.smbridge_auto_takeoff and args.communication == 'smbridge' and not closing
+                and not pending_land_exit and takeoff_prepare_sequence is None and not pending_preflights
+                and runtime_heartbeat is not None and runtime_heartbeat.flight_state == 'ready'):
+            challenge = runtime_heartbeat.preflight or {}
+            if (challenge.get('smbridge') is True and challenge.get('status') == 'passed'
+                    and challenge.get('task') == 'quadrotor_hover'
+                    and str(challenge.get('controller_source_id', '')).partition(':')[2] == controller_source_id
+                    and challenge.get('issued_at', 0) <= now < challenge.get('expires_at', 0)
+                    and challenge.get('request_id') not in handled_preflight_ids):
+                pending_preflights[runtime_heartbeat.runtime_id] = challenge
+                publish(SignalEvent('takeoff', 'takeoff', 'start', 1.0, now))
         if takeoff_prepare_sequence is not None and takeoff_expected_runtime_ids:
             live_heartbeats = runtime_source.live_heartbeats()
             candidates = live_heartbeats

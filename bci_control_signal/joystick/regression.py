@@ -8,6 +8,22 @@ BUTTONS = tuple(k for k in GAMEPAD_FIELDS if '_stick_' not in k and k not in ('i
 LABELS = AXES + BUTTONS + ('pad_present',)
 
 
+class DroneRegression:
+    labels = ('dx', 'dy', 'dz', 'idle', 'takeoff', 'land', 'yaw_left', 'yaw_right', 'pad_present')
+
+    def sample(self, raw, pose, deadzone):
+        def axis(pos, neg):
+            value = raw.get(pos, 0.) - raw.get(neg, 0.)
+            return value if abs(value) > deadzone else 0.
+        xyz = velocity(axis('left_stick_up', 'left_stick_down'),
+                       axis('left_stick_left', 'left_stick_right'),
+                       axis('right_stick_up', 'right_stick_down'))
+        yaw = axis('right_stick_left', 'right_stick_right')
+        key = ('land' if raw.get('a') else 'takeoff' if raw.get('y') else
+               'yaw_left' if yaw > 0 else 'yaw_right' if yaw < 0 else 'idle')
+        return dict(zip(self.labels[:3], xyz), **{key: 1.})
+
+
 class GamepadRegression:
     def __init__(self):
         self.neutral = None

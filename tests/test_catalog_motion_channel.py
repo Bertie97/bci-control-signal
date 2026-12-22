@@ -13,6 +13,154 @@ from bci_control_arm.protobuf_transport import ProtobufInputServer
 from bci_control_signal.keyboard.protobuf_transport import ProtobufPublisher
 from bci_control_signal.mtls import build_local_mtls_config
 from bci_control_signal.sm_bridge.paired_arm import ArmChannel
+from bci_control_signal.sm_bridge.control_profiles import apply_profile
+
+
+@pytest.mark.parametrize('protocol,contract,error', [
+    ('sm-pair/4', 'paired-classification-v1', None),
+    ('sm-pair/4', '', '运动协议'),
+    ('sm-pair/6', 'fenced-arm-v1', '机械臂.*围栏版本'),
+])
+def test_setup_only_reads_fields_even_with_publish_options(monkeypatch, protocol, contract, error):
+    import io
+    import struct
+    from bci_control_signal.sm_bridge import paired_arm
+
+    fields = {'IDLE': {'preview':'idle', 'catalog':{'motion_contract':contract}}, 'forward': {'preview':'forward'}}
+    payload = json.dumps({'fields':fields} if protocol == 'sm-pair/6' else fields).encode()
+    def connect(*args):
+        stream = io.BytesIO(struct.pack('!I', len(payload)) + payload)
+        return SimpleNamespace(selected_alpn_protocol=lambda: protocol, recv=stream.read, close=stream.close), bytes(16)
+    monkeypatch.setattr(paired_arm, '_connect', connect)
+    opts = SimpleNamespace(arm_host='localhost', arm_port=1, arm_ca='', arm_key='', arm_cert='',
+                           arm_password='', discover_fields=True, require_fence_revision=True, require_motion_contract=True)
+    assert paired_arm.SetupCatalog(opts).request('fields')['fields'] == fields
+    if error:
+        with pytest.raises(paired_arm.PairingError, match=error) as caught:
+            ArmChannel(opts)
+        if not contract:
+            assert '机械臂' not in str(caught.value)
+    else:
+        ArmChannel(opts).sock.close()
+
+
+def test_arm_without_fence_is_browsable_but_cannot_publish(tmp_path):
+    from bci_control_signal.sm_bridge.paired_arm import PairingError
+    identity = build_local_mtls_config(directory=tmp_path)
+    server = PairedInlet('127.0.0.1', 0, local_pairing_dir=tmp_path)
+    options = SimpleNamespace(arm_host='127.0.0.1', arm_port=server.listener.getsockname()[1],
+                              arm_ca=identity.ca_path, arm_cert=identity.cert_path, arm_key=identity.key_path,
+                              arm_password='', discover_fields=True)
+    try:
+        channel = ArmChannel(options)
+        try:
+            assert channel.fields and not channel.catalog_editor
+        finally:
+            channel.sock.close()
+        options.require_motion_contract = True
+        with pytest.raises(PairingError, match='围栏版本'):
+            ArmChannel(options)
+        assert server.pull_sample() == (None, None)
+    finally:
+        server.close_stream()
+
+
+@pytest.mark.parametrize('profile', ['five', 'drone_regression', 'gamepad_classification'])
+def test_drone_library_matches_live_mapping_choices(monkeypatch, profile):
+    from PySide6.QtWidgets import QApplication, QDialog, QListWidget
+    from bci_control_signal.sm_bridge import qt_gui
+    from bci_control_signal.sm_bridge.tls_runtime import default_tls_config
+    app = QApplication.instance() or QApplication([])
+    cfg = default_tls_config()
+    apply_profile(cfg, profile)
+    window = qt_gui.BridgeGUI(cfg)
+    lists = []
+    def inspect(dialog):
+        if isinstance(dialog, qt_gui.MappingDialog):
+            lists.append([dialog.action.itemText(i) for i in range(1, dialog.action.count())])
+        else:
+            widget = dialog.findChild(QListWidget)
+            lists.append([widget.item(i).text() for i in range(widget.count())])
+        return 0
+    monkeypatch.setattr(QDialog, 'exec', inspect)
+    try:
+        window.library.click()
+        assert not lists and '外设未连接' in window.log.toPlainText()
+        window.worker = object()
+        window.live_sources = SimpleNamespace(fields=('IDLE','ascend','descend','drone_xyz'),
+                                              catalog_editor=None, descriptions={'ascend':{'name':'上升'},
+                                              'descend':{'name':'下降'}, 'drone_xyz':{'axes':['dx','dy','dz'], 'vector_size':3}})
+        window.library.click()
+        window.lists[1].setCurrentItem(window.lists[1].topLevelItem(0))
+        window.edit_row(1, 'edit')
+        assert lists == [['IDLE','上升 (ascend)','下降 (descend)','drone_xyz (dx, dy, dz)']] * 2
+        window.live_sources = SimpleNamespace(fields=('IDLE','open_hand'), catalog_editor=None,
+                                              descriptions={'open_hand':{'name':'张手'}})
+        window.library.click()
+        assert lists[-1] == ['IDLE','张手 (open_hand)']
+    finally:
+        window.worker = window.live_sources = None
+        window.close()
+
+
+def test_library_button_never_opens_pairing_dialog(monkeypatch):
+    from PySide6.QtWidgets import QApplication
+    from bci_control_signal.keyboard.qt_arm import Library
+    from bci_control_signal.sm_bridge import qt_gui, qt_tls
+    from bci_control_signal.sm_bridge.tls_runtime import default_tls_config
+    app = QApplication.instance() or QApplication([])
+    config = default_tls_config()
+    apply_profile(config, 'five')
+    window = qt_gui.BridgeGUI(config)
+    monkeypatch.setattr(qt_tls, 'configure', lambda *a, **kw: pytest.fail('unexpected mTLS dialog'))
+    opened = []
+    def fetch(dialog, client):
+        client.send('test request')
+        opened.append(True)
+    monkeypatch.setattr(Library, 'fetch', fetch)
+    monkeypatch.setattr(Library, 'exec', lambda self: 0)
+    monkeypatch.setattr(qt_gui.QDialog, 'exec', lambda self: qt_gui.QDialog.DialogCode.Accepted)
+    try:
+        window.library.click()
+        assert not opened and 'TLS 证书' in window.log.toPlainText()
+        window.worker = object()
+        window.live_sources = SimpleNamespace(fields=('IDLE', 'forward'), catalog_replies={},
+                                              descriptions={}, catalog_editor='arm-actions-v1')
+        window.library.click()
+        assert opened and window.live_sources.catalog_edit[1] == 'test request'
+    finally:
+        window.worker = window.live_sources = None
+        window.close()
+
+
+def test_setup_mapping_reads_arm_without_upstream_or_publishing(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QApplication
+    from bci_control_signal.sm_bridge import qt_gui
+    from bci_control_signal.sm_bridge.tls_runtime import default_tls_config
+    app = QApplication.instance() or QApplication([])
+    certs = tmp_path/'certs'
+    identity = build_local_mtls_config(directory=certs)
+    server = PairedInlet('127.0.0.1', 0, local_pairing_dir=certs, fence_revision='a'*64)
+    config = default_tls_config()
+    apply_profile(config, 'five')
+    config.tls.update(arm_host='127.0.0.1', arm_port=server.listener.getsockname()[1],
+                      arm_ca=str(identity.ca_path), arm_cert=str(identity.cert_path), arm_key=str(identity.key_path))
+    window = qt_gui.BridgeGUI(config)
+    observed = []
+    def inspect(dialog):
+        observed.append(dialog.action.findData('control:forward'))
+        return 0
+    monkeypatch.setattr(qt_gui.MappingDialog, 'exec', inspect)
+    try:
+        assert not window.worker and not window.protocol_catalog
+        window.lists[1].setCurrentItem(window.lists[1].topLevelItem(0))
+        window.edit_row(1, 'edit')
+        assert observed and observed[0] >= 0
+        assert server.pull_sample() == (None, None)
+        assert window.arm_catalog_client().request('get')['revision']
+    finally:
+        window.close()
+        server.close_stream()
 
 
 @pytest.mark.parametrize('paired', [False, True])

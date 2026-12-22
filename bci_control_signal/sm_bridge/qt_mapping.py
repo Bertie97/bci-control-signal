@@ -123,7 +123,13 @@ class MappingDialog(QDialog):
             self.action.addItem(self.tr2('不输出', 'Unassigned'), '')
             for label, (action, _) in catalog.items():
                 if self.action.findData(action) < 0:
-                    self.action.addItem(label if action.startswith('action:') else action, action)
+                    detail = parent.descriptions.get(action, {}) if parent.tls_mode else {}
+                    self.action.addItem(parent.catalog_label(label, action), action)
+                    if detail.get('vector_size'):
+                        # This entry requires a vector, not a scalar classification mapping.
+                        self.action.model().item(self.action.count()-1).setEnabled(False)
+                    if detail.get('preview'):
+                        self.action.setItemData(self.action.count()-1, detail['preview'], Qt.ItemDataRole.ToolTipRole)
             self.action.setCurrentIndex(self.action.findData(item.action))
             self.value = OutputValue()
             self.value.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)

@@ -79,6 +79,21 @@ class OutputSignal:
     color: str = ""
     value_input: str = ""
     automatic: bool = False
+    component: str = ''
+
+
+def regression_outputs(config):
+    profile = config.policy_config.get('profile')
+    if profile not in ('drone_regression', 'gamepad_regression'):
+        return []
+    from ..joystick.regression import AXES
+    drone = profile == 'drone_regression'
+    existing = {r.component: r for r in config.outputs if r.component}
+    result = []
+    for axis in AXES[:3] if drone else AXES:
+        target = 'drone_xyz' if drone else 'control:j7_ccw / control:j7_cw' if axis == 'droll' else 'gamepad_xyz'
+        result.append(existing.get(axis) or OutputSignal(axis, target, 1., value_input=axis, component=axis))
+    return result
 
 
 def match_command(name, candidates):
@@ -99,7 +114,7 @@ def state_inputs(config):
     explicit = config.policy_config.get('state_inputs')
     if explicit is not None:
         return {s: k if k in inputs else '' for s,k in explicit.items()}
-    names = dict.fromkeys([*inputs, *(o.signal for o in config.outputs if not o.automatic)])
+    names = dict.fromkeys([*inputs, *(o.signal for o in config.outputs if not o.automatic and not o.component)])
     return {s: match_command(s, inputs) for s in names}
 
 
@@ -152,15 +167,17 @@ def state_scores(config, scores):
     return {name: scores[source] for name, source in states.items() if source in scores}
 
 
-def sync_outputs(config, catalog, field_names=None):
+def sync_outputs(config, catalog, field_names=None, *, preview=False):
     from .control_profiles import GAMEPAD_COMMANDS, sync_input_profile
     sync_input_profile(config)
     install_five_way(config)
-    existing = {row.signal: row for row in config.outputs}
+    existing = {row.signal: row for row in config.outputs if not row.component}
     used = {row.color.lower() for row in existing.values() if row.color}
     palette = ['#167d8d', '#c74748', '#946b12', '#4776b4', '#9159aa', '#36864a', '#b85822', '#aa457e']
     rows = []
     for state, source in state_inputs(config).items():
+        if preview:
+            source = config.policy_config.get('state_inputs', {}).get(state, source)
         row = existing.get(state) or OutputSignal(state, '', 1., automatic=True)
         if not row.color:
             available = [color for color in palette if color not in used]
@@ -172,6 +189,12 @@ def sync_outputs(config, catalog, field_names=None):
             used.add(row.color)
         if row.automatic:
             match = match_command(state, catalog) or match_command(source, catalog)
+            if not match and field_names:
+                match = match_command(state, field_names) or match_command(source, field_names)
+            if preview and not catalog and config.policy_config.get('profile') == 'input':
+                match = 'IDLE' if source == 'idle' else source
+            if preview and not catalog and config.policy_config.get('profile', '').startswith('drone_'):
+                match = 'IDLE' if state == 'idle' else state
             if config.policy_config.get('profile') == 'gamepad_classification':
                 match = 'control:' + GAMEPAD_COMMANDS[source] if source in GAMEPAD_COMMANDS else ''
             if config.policy_config.get('profile') == 'gamepad_regression':
@@ -187,13 +210,13 @@ def sync_outputs(config, catalog, field_names=None):
                 elif state == 'click' and not passthrough(config):
                     match = ''
             match = (field_names or {}).get(match,match)
-            row.action, row.value = catalog.get(match, ('', 1.))
+            row.action, row.value = catalog.get(match, (match if preview and not catalog else '', 1.))
             row.active = [match] if match else []
         rows.append(row)
-    config.outputs = rows
+    config.outputs = rows + regression_outputs(config)
 
 
-LATENCY_TOLERANCES_MS = (100, 200, 500, 1000)
+LATENCY_MULTIPLIERS = (1, 2, 5, 10)
 
 
 @dataclass
@@ -207,7 +230,7 @@ class BridgeConfig:
     task: str = "quadrotor_hover"
     alpha: float = 0.20
     stale_after_s: float = 0.12
-    latency_tolerance_ms: int = 200
+    latency_multiplier: int = 2
     enter_threshold: float = 0.60
     exit_threshold: float = 0.40
     action_hold_s: float = 0.10
@@ -253,9 +276,13 @@ class BridgeConfig:
 
     tls: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def latency_window_s(self) -> tuple[float, float]:
+        return -10 * self.latency_multiplier / 1000, 200 * self.latency_multiplier / 1000
+
     def validate(self) -> None:
-        if self.latency_tolerance_ms not in LATENCY_TOLERANCES_MS:
-            raise ValueError('延时容差必须为 100、200、500 或 1000 ms')
+        if type(self.latency_multiplier) is not int or self.latency_multiplier not in LATENCY_MULTIPLIERS:
+            raise ValueError('延时容差必须为 x1、x2、x5 或 x10')
         from .tls_settings import validate_settings
         from .regression import validate_settings as validate_regression
         validate_regression(self.policy_config)
@@ -285,6 +312,12 @@ class BridgeConfig:
     def load(cls, path: str | Path) -> BridgeConfig:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         data.pop("keyboard_enabled", None)
+        if 'latency_tolerance_ms' in data:
+            legacy = data.pop('latency_tolerance_ms')
+            if 'latency_multiplier' not in data:
+                if legacy not in (100, 200, 500, 1000):
+                    raise ValueError('无效的旧版延时容差')
+                data['latency_multiplier'] = int(legacy) // 100
         for item in data.get("mappings", []):
             item.setdefault("input_mode_before_disabled", "lsl")
         data["mappings"] = [ActionMapping(**item) for item in data.get("mappings", [])]

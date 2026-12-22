@@ -23,14 +23,15 @@ GAMEPADLITE_BUTTONS = ("up", "down", "left", "right", "a", "b")
 GAMEPADLITE_ACTIONS = ("idle",) + GAMEPADLITE_BUTTONS
 
 
-def _gamepad_timing(timestamp_us, now_us, stale_after_s):
+def _gamepad_timing(timestamp_us, now_us, window_s):
     delta_us = now_us - timestamp_us if timestamp_us else 0
     age = delta_us / 1e6
-    if not -.01 <= age <= stale_after_s:
-        reason = '时间戳超前' if age < -.01 else '时间戳过期'
+    lower, upper = window_s
+    if not lower <= age <= upper:
+        reason = '时间戳超前' if age < lower else '时间戳过期'
         raise ValueError(f'stale or future gamepad timestamp：{reason}；桥接检查时间={now_us} Unix µs，'
                          f'消息 timestamp={timestamp_us} Unix µs，本机减消息={delta_us/1000:+.3f} ms，'
-                         f'允许范围=[-10.000, +{stale_after_s*1000:.3f}] ms')
+                         f'允许范围=[{lower*1000:+.3f}, {upper*1000:+.3f}] ms')
     return (timestamp_us or now_us) / 1e6, age
 
 
@@ -284,6 +285,7 @@ class LiveSources:
         self.descriptions = {}
         self.catalog_replies = {}
         self.catalog_edit = None
+        self.catalog_editor = None
         self.parameter_sample = (0., {})
         self._measured = None
         self.reinitialize = threading.Event()
@@ -425,11 +427,15 @@ async def bridge(args, password, *, stop=None, report=None, sent=None, config=No
     pad_present = None
     rates_request = None
 
+    axis_rows = []
+
     def refresh_rows():
+        from .bridge import regression_outputs
+        axis_rows[:] = regression_outputs(cfg)
         if not args.mapping:
             sync_outputs(cfg, catalog,field_names)
             rows.clear()
-            rows.update((o.signal, o) for o in cfg.outputs if o.enabled and o.action in catalog)
+            rows.update((o.signal, o) for o in cfg.outputs if not o.component and o.enabled and o.action in catalog)
 
     def sync_selection():
         nonlocal active_selection, model, seq, scores, last, policy, smoother, rates_request
@@ -445,7 +451,9 @@ async def bridge(args, password, *, stop=None, report=None, sent=None, config=No
                 return
             cfg.mappings = selection[1]
             if not selection[0].is_value:
-                validate_profile(cfg, [m.signal for m in cfg.mappings if m.input_mode != 'disabled'])
+                available = selection[0].action_names
+                validate_profile(cfg, [m.signal for m in cfg.mappings if m.input_mode != 'disabled'
+                                       and (m.input_value or m.signal) in available])
             cfg.policy_config['input_kind'] = selection[0].input_kind
             refresh_rows()
             input_values.clear()
@@ -465,8 +473,6 @@ async def bridge(args, password, *, stop=None, report=None, sent=None, config=No
             sources.observe(stream)
             sync_selection()
             if not active_selection or stream != active_selection[0]: return
-            if not stream.is_value:
-                validate_profile(cfg, stream.action_names)
         if message.decoder.type == dec.DEC_EFFECTOR_STATUS and message.decoder.HasField('effector_status'):
             st = message.decoder.effector_status
             if st.type != eff.EFF_GAMEPADLITE:
@@ -478,7 +484,8 @@ async def bridge(args, password, *, stop=None, report=None, sent=None, config=No
             elif target_source_id and target_source_id != 'EFF_GAMEPADLITE':
                 return
             values = decode_gamepadlite_scores(st.gamepadlite, st.gamepad_down)
-            validate_profile(cfg, GAMEPADLITE_ACTIONS)
+            if sources is None:
+                validate_profile(cfg, GAMEPADLITE_ACTIONS)
             identity = (sid, GAMEPADLITE_ACTIONS, b'EFF_GAMEPADLITE', False, ())
             n = int(st.output_sequence or (seq + 1))
             if model != identity:
@@ -502,7 +509,7 @@ async def bridge(args, password, *, stop=None, report=None, sent=None, config=No
             if sources is not None:
                 sources.parameter_sample = (last, dict(input_values))
             if isinstance(policy, GraphStateMachine) and policy.event_edges:
-                stamp, _ = _gamepad_timing(message.timestamp, time.time_ns() // 1000, cfg.latency_tolerance_ms / 1000)
+                stamp, _ = _gamepad_timing(message.timestamp, time.time_ns() // 1000, cfg.latency_window_s)
                 policy.observe(selected, stamp, cfg.stale_after_s)
             scores = dict(zip(selected, smoother.update(tuple(selected.values()), last), strict=True))
             if report: report(selected)
@@ -520,10 +527,11 @@ async def bridge(args, password, *, stop=None, report=None, sent=None, config=No
             return
         if regression and cfg.policy_config.get('profile') == 'gamepad_classification':
             raise ValueError('实体手柄（分类版）需要上游选择分类输出，而不是回归输出')
-        if not regression:
+        if not regression and sources is None:
             validate_profile(cfg, cls_preview.action_names)
         age=(time.time_ns()//1000-message.timestamp)/1e6
-        if not -.01 <= age <= cfg.latency_tolerance_ms / 1000: raise ValueError('stale or future classification timestamp')
+        lower, upper = cfg.latency_window_s
+        if not lower <= age <= upper: raise ValueError('stale or future classification timestamp')
         cls=Envelope.FromString(data).decoder.classification
         info=cls.stream
         identity=(sid,tuple(cls.action_names),info.SerializeToString(deterministic=True), bool(cls.continuous_values),tuple(cls.is_value))
@@ -617,9 +625,12 @@ async def bridge(args, password, *, stop=None, report=None, sent=None, config=No
             await asyncio.sleep(.01)
         try:
             stage = '下游连接及动作发现'
-            channel=await asyncio.to_thread(ArmChannel,argparse.Namespace(**(vars(args) | {'discover_fields': True, 'require_fence_revision': not drone_profile})))
+            channel=await asyncio.to_thread(ArmChannel,argparse.Namespace(**(vars(args) | {'discover_fields': True, 'require_motion_contract': True})))
             fields = channel.fields
-            if drone_profile and set(fields) != {'IDLE', 'forward', 'yaw_left', 'yaw_right'}:
+            if drone_regression and (not {'IDLE','yaw_left','yaw_right','drone_xyz'} <= set(fields)
+                    or channel.descriptions.get('drone_xyz', {}).get('vector_size') != 3):
+                raise PairingError('下游未声明无人机三维平移和偏航；请更新无人机接收端')
+            if drone_profile and not drone_regression and not {'IDLE', 'forward', 'yaw_left', 'yaw_right'} <= set(fields):
                 raise PairingError('下游不是无人机四动作接收端')
             field_names.update({d['executor_field']:k for k,d in getattr(channel,'descriptions',{}).items() if 'executor_field' in d})
             if cfg.policy_config.get('profile'):
@@ -633,6 +644,7 @@ async def bridge(args, password, *, stop=None, report=None, sent=None, config=No
             catalog.update((name, (name, 1.)) for name in fields)
             refresh_rows()
             if sources is not None:
+                sources.catalog_editor = getattr(channel, 'catalog_editor', None)
                 sources.descriptions = getattr(channel, 'descriptions', {})
                 sources.fields = fields
         except PairingError:
@@ -671,7 +683,7 @@ async def bridge(args, password, *, stop=None, report=None, sent=None, config=No
             key = mapping.get(action) if args.mapping else row.action if row else None
             if not key and not cfg.mappings and not cfg.outputs and not args.mapping:
                 key = match_command(action, fields)
-            if policy is None and key and key.lower() in {'up','down','left','right','click','w','a','s','d','r','mode_next'}:
+            if not drone_profile and policy is None and key and key.lower() in {'up','down','left','right','click','w','a','s','d','r','mode_next'}:
                 key = 'IDLE'
             value = (input_values.get(row.value_input, scalar_values.get(row.value_input, 0.)) if row.value_input else row.value) if row else 1.
             parameter = None
@@ -682,31 +694,40 @@ async def bridge(args, password, *, stop=None, report=None, sent=None, config=No
                 key = 'IDLE'
             if rates_request is None:
                 key = 'IDLE'
-            rates = control_rates(key, getattr(channel,'descriptions',{}).get(key,{}),
+            rates = None if drone_profile else control_rates(key, getattr(channel,'descriptions',{}).get(key,{}),
                                   (rates_request,''), scalar_values)
             if rates is not None and not any(rates) and not key.startswith('action:'):
                 key = 'IDLE'
             command = key if key == 'IDLE' or value == 1 else {key: value, 'IDLE': 1-value}
             kwargs = {'parameter':parameter} if parameter is not None and key!='IDLE' else {}
+            axes_values = {r.component: (scalar_values.get(r.value_input) if r.enabled and r.value_input else 0.)
+                           for r in axis_rows}
+            translation_ready = all(axes_values.get(k) is not None for k in ('dx','dy','dz'))
             if drone_regression:
-                key, value = 'IDLE', 0.
-                axes = ('forward', 'yaw_left', 'yaw_right')
-                if (not first_output and not stale and rates_request is not None
-                        and not input_values.get('idle', 0.) and all(k in scalar_values for k in axes)):
-                    strengths = {k:scalar_values[k] for k in axes}
-                    peak = max(strengths.values())
-                    winners = [k for k,v in strengths.items() if math.isclose(v, peak, abs_tol=1e-6)]
-                    if all(0 <= v <= 1 for v in strengths.values()) and peak > .05 and len(winners)==1:
-                        winner = winners[0]
-                        if winner in rows and rows[winner].action in axes:
-                            key, value = rows[winner].action, peak
-                command = action = key
-                kwargs = {'speed_percent': value * 100}
+                axes = ('dx','dy','dz')
+                valid = (not stale and rates_request is not None and scalar_values.get('pad_present') == 1
+                         and translation_ready)
+                xyz = tuple(axes_values[k] for k in axes) if valid else (0.,0.,0.)
+                if not math.isfinite(math.hypot(*xyz)) or math.hypot(*xyz) > 1.00001:
+                    raise ValueError('无效的无人机三维平移向量')
+                if not valid or vector_session != model:
+                    vector_armed = False
+                vector_session = model
+                if valid and not any(xyz) and input_values.get('idle') == 1:
+                    vector_armed = True
+                command = key if vector_armed and not first_output else 'IDLE'
+                kwargs = {}
+                lifecycle = any(input_values.get(k, 0.) for k in ('takeoff','land')) or action in ('takeoff','land')
+                if vector_armed and not first_output and not lifecycle and any(xyz) and command in ('IDLE','yaw_left','yaw_right'):
+                    if command == 'IDLE':
+                        command = 'drone_xyz'
+                    kwargs['drone_xyz'] = xyz
+                key = command
                 rates = None
-            if gamepad and all(k in scalar_values for k in ('dx','dy','dz')):
-                xyz = tuple(scalar_values[k] for k in ('dx','dy','dz'))
-                angular = tuple(scalar_values.get(k, 0.) for k in ('dtheta','dphi'))
-                roll = scalar_values.get('droll', 0.)
+            if gamepad and translation_ready:
+                xyz = tuple(axes_values[k] for k in ('dx','dy','dz'))
+                angular = tuple(axes_values[k] or 0. for k in ('dtheta','dphi'))
+                roll = axes_values['droll'] or 0.
                 if not math.isfinite(roll) or abs(roll) > 1:
                     raise ValueError('无效的手柄腕转速度')
                 if not all(math.isfinite(v) and abs(v)<=1.00001 for v in angular):
@@ -730,7 +751,7 @@ async def bridge(args, password, *, stop=None, report=None, sent=None, config=No
                     key = field_names.get(joint, joint)
                     if key not in fields:
                         raise PairingError('接收端未声明腕部旋转：' + joint)
-                    rates = control_rates(key, channel.descriptions.get(key, {}), (rates_request, 'droll'), scalar_values)
+                    rates = control_rates(key, channel.descriptions.get(key, {}), (rates_request, 'droll'), axes_values)
                     command = action = key
                     value = abs(roll)
                 elif (ready and
@@ -743,13 +764,13 @@ async def bridge(args, password, *, stop=None, report=None, sent=None, config=No
                     if paired_angles:
                         kwargs['angular'] = tuple(v/max(1., math.hypot(*angular)) for v in angular)
                     action, value = key, 1.
-            else:
+            elif not drone_regression:
                 vector_armed = False
             if gamepad and status and not action_fault:
                 notice = ('请选择上游手柄回归流' if model is None else
                           '手柄输入已超时' if stale else
                           '上游未报告手柄连接' if pad_present == 0 else
-                          '输入缺少已启用的 dx/dy/dz 回归轴' if not {'dx','dy','dz'} <= scalar_values.keys() else
+                          '输入缺少已绑定的平移回归轴' if not translation_ready else
                           '请先松开摇杆并让各轴回中' if not vector_armed else '')
                 if notice != last_input_notice:
                     status('connected', notice or '手柄回归输入已就绪')
@@ -769,7 +790,7 @@ async def bridge(args, password, *, stop=None, report=None, sent=None, config=No
             if sources is not None and sources.catalog_edit is not None:
                 expiry, edit = sources.catalog_edit
                 sources.catalog_edit = None
-                if time.monotonic() < expiry:
+                if sources.catalog_editor == 'arm-actions-v1' and time.monotonic() < expiry:
                     kwargs['catalog_edit'] = edit
             feedback = await asyncio.to_thread(channel.send, command, **kwargs)
             if feedback:
@@ -829,6 +850,10 @@ async def bridge(args, password, *, stop=None, report=None, sent=None, config=No
         exc.add_note(f'{stage}；输入序号={seq}，距最后输入={age}，动作={pending_key or "-"}，请求={pending_id or "-"}')
         raise
     finally:
+        if sources is not None:
+            sources.fields, sources.descriptions, sources.catalog_editor = (), {}, None
+            sources.catalog_edit = None
+            sources.catalog_replies.clear()
         upstream.cancel()
         if writer: writer.close()
         try:
