@@ -158,7 +158,7 @@ class ArmChannel:
         self.duplex = self.sock.selected_alpn_protocol() in ('sm-pair/5','sm-pair/6')
         self.last_rates = self.last_source = None
 
-    def send(self, command, *, manual_rates=None, source_id=None, parameter=None, request_id=None, speed_percent=None, xyz=None, angular=None, catalog_edit=None, drone_xyz=None):
+    def send(self, command, *, manual_rates=None, source_id=None, parameter=None, request_id=None, speed_percent=None, xyz=None, angular=None, catalog_edit=None, drone_xyz=None, gripper_align=None):
         if getattr(self, 'catalog_only', False):
             raise ValueError('只读目录连接不能发布指令')
         names = ARM_ACTION_NAMES
@@ -193,6 +193,10 @@ class ArmChannel:
         msg.decoder.type = wire.DEC_CONTROL_CLASSIFICATION
         self.seq += 1
         sample = msg.decoder.classification
+        if gripper_align:
+            if command != 'IDLE' or not self.descriptions.get('IDLE',{}).get('gripper_align'):
+                raise ValueError('机械臂接收端不支持调姿，请更新后重启')
+            sample.stream.extra['gripper_align'] = gripper_align
         if catalog_edit is not None:
             sample.stream.extra['catalog_edit'] = catalog_edit
         if getattr(self, 'fence_revision', None):
@@ -207,7 +211,7 @@ class ArmChannel:
                 raise ValueError('invalid drone translation')
             sample.continuous_values.extend(drone_xyz)
         if angular is not None:
-            if (xyz is None or len(angular) != 2 or not all(map(math.isfinite, angular))
+            if (xyz is None or len(angular) not in (2,3) or not all(map(math.isfinite, angular))
                     or math.hypot(*angular) > 1.00001):
                 raise ValueError('invalid gamepad angular rates')
             sample.continuous_values.extend(angular)

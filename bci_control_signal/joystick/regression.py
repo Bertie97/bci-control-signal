@@ -28,7 +28,7 @@ class GamepadRegression:
     def __init__(self):
         self.neutral = None
 
-    def sample(self, raw, pose, deadzone):
+    def sample(self, raw, pose, deadzone, motion_velocity=(0., 0., 0.)):
         if pose is None:
             self.neutral = None
         elif self.neutral is None:
@@ -42,11 +42,11 @@ class GamepadRegression:
         yaw = axis('right_stick_left', 'right_stick_right')
         z = (raw.get('y', 0.) - raw.get('a', 0.)
              if raw.get('y') or raw.get('a') else .4 * pitch)
-        translation = velocity(axis('left_stick_up', 'left_stick_down'),
-                               axis('left_stick_left', 'left_stick_right'), z)
+        manual = (axis('left_stick_up', 'left_stick_down'),
+                  axis('left_stick_left', 'left_stick_right'), z)
+        translation = velocity(*(stick or imu for stick, imu in zip(manual, motion_velocity, strict=True)))
         roll = 0.
-        rotation = velocity(pitch, yaw)
-        if not (pitch or yaw) and pose is not None:
+        if pose is not None:
             angles = (self.neutral * pose).toEulerAngles()
 
             def tilt(degrees):
@@ -54,9 +54,11 @@ class GamepadRegression:
                 amount = min(1., max(0., (abs(degrees) - 3.) / 42.))
                 return amount if degrees >= 0 else -amount
 
-            pitch, yaw, roll = tilt(angles.x()), tilt(angles.y()), tilt(angles.z())
-            rotation = tuple(v * MOTION_SPEED_SCALE for v in velocity(pitch, yaw))
-            roll *= MOTION_SPEED_SCALE
+            imu_pitch, imu_yaw = velocity(tilt(angles.x()), tilt(angles.y()))
+            pitch = pitch or imu_pitch * MOTION_SPEED_SCALE
+            yaw = yaw or imu_yaw * MOTION_SPEED_SCALE
+            roll = tilt(angles.z()) * MOTION_SPEED_SCALE
+        rotation = velocity(pitch, yaw)
         values = dict(zip(AXES, translation + rotation + (roll,), strict=True))
         values.update((key, raw[key]) for key in BUTTONS if raw.get(key))
         return values

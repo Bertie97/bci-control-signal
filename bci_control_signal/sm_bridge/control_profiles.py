@@ -6,6 +6,19 @@ NAMES = {'input':'图与输出预设', 'five':'机械臂5路控制', 'claw':'机
          'gamepad_classification':'实体手柄（分类版）', 'gamepad_regression':'实体手柄（回归版）',
          'drone_classification':'无人机（分类版）', 'drone_regression':'无人机（回归版）'}
 
+ALIGN_BINDINGS = {'l3': 'gripper_align:down', 'r3': 'gripper_align:horizontal'}
+
+
+def alignment_bound(cfg, request):
+    from .bridge import state_inputs
+    parts = request.split(':')
+    if len(parts) != 3:
+        return False
+    action = 'gripper_align:' + parts[1]
+    inputs = state_inputs(cfg)
+    return any(r.enabled and r.action == action and ALIGN_BINDINGS.get(inputs.get(r.signal)) == action
+               for r in cfg.outputs)
+
 GAMEPAD_COMMANDS = {
     'left_stick_up':'forward', 'left_stick_down':'backward',
     'left_stick_left':'left', 'left_stick_right':'right',

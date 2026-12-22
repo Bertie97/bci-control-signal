@@ -30,10 +30,15 @@ class GamepadWidget(QWidget):
         self.offset = QPointF()
         self.hardware = {}
         self.grips = set()
+        self.control_mode = 'ya'
+
+    def set_control_mode(self, mode):
+        self.control_mode = mode
+        self.update()
 
     def transform(self):
-        scale = min(self.width() / 420, self.height() / 294)
-        return QTransform().translate(self.width()/2, self.height()/2).scale(scale, scale).translate(-250, -279)
+        scale = min(self.width() / 420, self.height() / 312)
+        return QTransform().translate(self.width()/2, self.height()/2).scale(scale, scale).translate(-250, -272)
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -41,14 +46,23 @@ class GamepadWidget(QWidget):
         p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
         p.setTransform(self.transform())
         self.image.render(p, QRectF(40, 155, 420, 270))
+        font = p.font(); font.setPixelSize(11); font.setBold(True); p.setFont(font)
         for i, center in enumerate(self.sticks):
             prefix = ('left_stick_', 'right_stick_')[i]
             axis = lambda direction: self.hardware.get(prefix + direction, 0.)
             delta = self.offset if i == self.stick else QPointF(axis('right') - axis('left'), axis('down') - axis('up'))
             p.setPen(QPen(QColor('#285563'), 1.6))
             p.setBrush(QColor('#c9e7e6') if delta.isNull() else QColor('#51b6a6'))
-            p.drawEllipse(center + delta * 17, 14, 14)
-        font = p.font(); font.setPixelSize(11); font.setBold(True); p.setFont(font)
+            cap = center + delta * 17
+            click_key = ('l3', 'r3')[i]
+            pressed = self.hardware.get(click_key, 0.) > 0
+            if pressed:
+                p.setBrush(QColor('#00685f'))
+            p.drawEllipse(cap, 14, 14)
+            if pressed:
+                p.setPen(Qt.GlobalColor.white)
+                p.drawText(QRectF(cap.x()-14, cap.y()-14, 28, 28),
+                           Qt.AlignmentFlag.AlignCenter, click_key.upper())
         for name, (bx, by, text) in BUTTONS.items():
             rect = self.button_rect(name)
             p.setPen(QPen(QColor('#285563'), 1))
@@ -59,6 +73,25 @@ class GamepadWidget(QWidget):
             elif pressed:
                 p.drawEllipse(rect)
             p.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
+
+        labels = ({
+            'y': '上升', 'a': '下降',
+            'x': '腕左', 'b': '腕右', 'l1': '夹爪8900', 'r1': '夹爪0',
+            'l2': '夹开', 'r2': '夹合',
+        } if self.control_mode == 'ya' else {
+            'dpad_up': '上升', 'dpad_down': '下降', 'l1': '下降', 'r1': '上升',
+            'l2': '腕左', 'r2': '腕右', 'y': '夹合', 'a': '夹开',
+        })
+        label_font = p.font(); label_font.setPixelSize(9); label_font.setBold(False); p.setFont(label_font)
+        p.setPen(QColor('#285563'))
+        for name, text in labels.items():
+            rect = self.button_rect(name)
+            top = rect.top() - 15 if name in ('l2', 'r2') else rect.bottom() + 3
+            p.drawText(QRectF(rect.x() - 18, top, rect.width() + 36, 13),
+                       Qt.AlignmentFlag.AlignCenter, text)
+        for center, text in zip(self.sticks, ('移动 · L3 朝下', '姿态 · R3 调平')):
+            p.drawText(QRectF(center.x() - 44, center.y() + 31, 88, 13),
+                       Qt.AlignmentFlag.AlignCenter, text)
 
         for name, sign in (('m1', -1), ('m2', 1)):
             supported = name in self.grips

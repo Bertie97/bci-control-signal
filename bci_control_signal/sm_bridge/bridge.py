@@ -168,7 +168,7 @@ def state_scores(config, scores):
 
 
 def sync_outputs(config, catalog, field_names=None, *, preview=False):
-    from .control_profiles import GAMEPAD_COMMANDS, sync_input_profile
+    from .control_profiles import ALIGN_BINDINGS, GAMEPAD_COMMANDS, sync_input_profile
     sync_input_profile(config)
     install_five_way(config)
     existing = {row.signal: row for row in config.outputs if not row.component}
@@ -211,6 +211,9 @@ def sync_outputs(config, catalog, field_names=None, *, preview=False):
                     match = ''
             match = (field_names or {}).get(match,match)
             row.action, row.value = catalog.get(match, (match if preview and not catalog else '', 1.))
+            if config.policy_config.get('profile') in ('gamepad_regression','gamepad_classification') and source in ALIGN_BINDINGS:
+                # Alignment is a confirmed transaction, not an ordinary catalog command.
+                match = row.action = ALIGN_BINDINGS[source]
             row.active = [match] if match else []
         rows.append(row)
     config.outputs = rows + regression_outputs(config)

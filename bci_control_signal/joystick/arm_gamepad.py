@@ -1,6 +1,29 @@
 """Digital arm intent after the physical gamepad dead zone."""
 
 
+# Translate physical controls into the existing arm protocol's button slots.
+LAYOUTS = {
+    'ya': {},
+    'dpad': {'dpad_up': 'y', 'dpad_down': 'a', 'r1': 'y', 'l1': 'a',
+             'l2': 'x', 'r2': 'b',
+             'y': 'r2', 'a': 'l2', 'b': None, 'x': None},
+}
+
+
+def layout_fields(raw, mode):
+    mapping = LAYOUTS[mode]
+    fields = {}
+    for key, value in raw.items():
+        target = mapping.get(key, key)
+        if mode == 'dpad' and key in ('l2', 'r2'):
+            if value <= .05:
+                continue
+            value = 1.
+        if target:
+            fields[target] = value
+    return fields
+
+
 def arm_intent(fields):
     motion = []
     for a, b, positive, negative in (

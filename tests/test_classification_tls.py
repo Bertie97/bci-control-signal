@@ -171,7 +171,7 @@ def test_authorized_tls_to_realman_lease(tmp_path, monkeypatch, gamepad, remap):
                             packet = Envelope.FromString(pack_vector(
                                 ([0.,0.,0.,.5,-.25] if 6 <= n < 10 else
                                  [.5,-.375,-.2,-.5,.25] if 10 <= n < 16 else [0.]*5)
-                                + [.5 if 16 <= n < 26 else -.5 if 26 <= n < 36 else 0., float(n < 36)],
+                                + [.5 if 10 <= n < 26 else -.5 if 26 <= n < 36 else 0., float(n < 36)],
                                 {'classes':['dx','dy','dz','dtheta','dphi','droll','pad_present'],'source_id':'manual-gamepad'},
                                 is_value=[True]*7,session=b'x'*16,sequence=n,
                                 timestamp_us=time.time_ns()//1000,destination=13))
@@ -235,7 +235,7 @@ def test_authorized_tls_to_realman_lease(tmp_path, monkeypatch, gamepad, remap):
                 assert ('gamepad_xyz',) in seen
                 expected = (-.375,0.,0.) if remap else (.5,-.375,-.2)
                 assert lease.gamepad_xyz == pytest.approx(expected)
-                assert lease.gamepad_angular == (-.5,.25)
+                assert lease.gamepad_angular == (-.5,.25,.5)
                 axes = ('dx','dy','dz','dtheta','dphi')
                 vectors = [tuple(row[k] for k in axes) for row in displayed if 'dx' in row]
                 assert any(v == pytest.approx((*expected,-.5,.25)) for v in vectors)

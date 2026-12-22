@@ -1689,6 +1689,8 @@ class BridgeGUI(Window):
                 self.report.emit('输出映射已更新，下次启动发布时生效')
 
     def preview_action(self, action, row=None):
+        if action in ('gripper_align:down','gripper_align:horizontal'):
+            return '夹爪锚点固定 · ' + ('末端朝下' if action.endswith(':down') else '保持 yaw 调平')
         definition = self.descriptions.get(action, {})
         text = definition.get('preview') or action
         parameter = definition.get('parameter')
@@ -1949,8 +1951,8 @@ class BridgeGUI(Window):
             )
         )
         signed = self.tls_mode and bool(axes)
-        vector_colors = dict(zip(('dx','dy','dz','dtheta','dphi'),
-                                 ('#167d8d','#c74748','#946b12','#4776b4','#9159aa'), strict=True))
+        vector_colors = dict(zip(('dx','dy','dz','dtheta','dphi','droll'),
+                                 ('#167d8d','#c74748','#946b12','#4776b4','#9159aa','#368647'), strict=True))
         if signed and self.config.policy_config.get('profile') == 'gamepad_regression':
             output_text = '   '.join(f'{k}: {self.last_sent[k]:+.3f}' for k in vector_colors if k in self.last_sent)
             if output_text:

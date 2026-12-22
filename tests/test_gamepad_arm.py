@@ -7,9 +7,19 @@ import pytest
 from bci_control_arm.protobuf_transport import ProtobufInputServer
 from bci_control_arm.realman import Lease
 
-from bci_control_signal.joystick.arm_gamepad import arm_intent
+from bci_control_signal.joystick.arm_gamepad import arm_intent, layout_fields
 from bci_control_signal.joystick.transport import ArmTLSConfig, GamepadArmTransport
 from bci_control_signal.mtls import ensure_local_pairing
+
+
+@pytest.mark.parametrize('mode,key,motion,grip', [
+    ('ya', 'y', ('ascend',), None), ('ya', 'a', ('descend',), None),
+    ('ya', 'b', ('j7_cw',), None), ('dpad', 'b', (), None),
+    ('dpad', 'y', (), 'gripper_jog_close'), ('dpad', 'a', (), 'gripper_jog_open'),
+    ('dpad', 'r1', ('ascend',), None), ('dpad', 'l1', ('descend',), None),
+])
+def test_layout_face_buttons(mode, key, motion, grip):
+    assert arm_intent(layout_fields({key: 1}, mode)) == (motion, grip)
 
 
 @pytest.mark.parametrize('key,motion', [

@@ -24,6 +24,7 @@ class Node:
             os.close(self.fd)
             raise
         self.axes = {}
+        self.last_axis_at = None
         self.keys = {}
 
     def poll(self):
@@ -38,6 +39,7 @@ class Node:
             for _, value, kind, index in struct.iter_unpack('=IhBB', data):
                 if kind & 0x7f == 2:
                     self.axes[self.axis_map[index]] = value
+                    self.last_axis_at = time.monotonic()
                 elif kind & 0x7f == 1:
                     code = self.key_map[index]
                     self.keys[code] = value

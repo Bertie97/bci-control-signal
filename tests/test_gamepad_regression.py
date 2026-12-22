@@ -24,7 +24,7 @@ def test_attitude_handoff_and_reconnect():
         data = mapper.sample(raw, pose, .25)
         return data['dtheta'], data['dphi'], data['droll']
     assert axes({'right_stick_left': .24}, pose) == pytest.approx((-.25,0,.25), abs=1e-5)
-    assert axes({'right_stick_right': .3}, pose) == (0,-.3,0)
+    assert axes({'right_stick_right': .3}, pose) == pytest.approx((-.25,-.3,.25), abs=1e-5)
     assert axes({}, pose) == pytest.approx((-.25,0,.25), abs=1e-5)
     for sign in (1,-1):
         assert axes({}, base * QQuaternion.fromEulerAngles(0, sign*24, 0)) == pytest.approx((0,sign*.25,0), abs=1e-5)

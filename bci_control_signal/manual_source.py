@@ -41,6 +41,7 @@ class ManualSource:
         self._click_edge = 0.
         self._field_state = None
         self.manual_rates = (0.,0.,0.)
+        self.gripper_align = None
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._clients = set()
@@ -163,7 +164,9 @@ class ManualSource:
                                         current = pulse
                                 if current is not None and now - updated < .2:
                                     values = current
-                            send(pack_vector(values, metadata, weights=fields is not None and not regression,
+                            align = owner.gripper_align
+                            meta = dict(metadata, gripper_align=align[0]) if align and time.monotonic()-align[1] < .15 else metadata
+                            send(pack_vector(values, meta, weights=fields is not None and not regression,
                                              is_value=(True,) * len(values) if regression else None,
                                              manual_rates=owner.manual_rates,
                                              continuous_values=values if fields is not None and not regression else (),

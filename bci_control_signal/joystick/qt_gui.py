@@ -43,9 +43,10 @@ from ..qt_manual_source import SourceTLSPanel, publication_status
 from ..spatial_input import velocity
 from ..qt_ui import RoundedComboBox, Window, application, group
 from .gamepad_widget import GAMEPAD_FIELDS, GamepadWidget
+from .arm_gamepad import layout_fields
 from .dualsense import DualSense
 from .transport import GamepadArmTransport
-from .gyro_plot import GyroPlot
+from .gyro_plot import GyroPlot, MotionPosition, VelocityPlot
 from . import regression
 from .protocol import (
     JoystickCommand,
@@ -422,12 +423,27 @@ class JoystickWindow(Window):
             motion_row = QHBoxLayout()
             self.gyro_plot = GyroPlot()
             motion_row.addWidget(self.gyro_plot)
+            self.motion_position = MotionPosition()
+            self.velocity_plot = VelocityPlot()
+            motion_row.addWidget(self.velocity_plot)
+            self.velocity_plot.hide()
             motion_row.addWidget(self.motion_status, 1)
             motion_tools = QHBoxLayout()
-            self.motion_switch = QCheckBox('重力感应')
+            self.motion_switch = QCheckBox('姿态')
             self.motion_switch.setChecked(self._usb.motion_enabled)
             self.motion_switch.toggled.connect(self._toggle_motion)
             motion_tools.addWidget(self.motion_switch)
+            self.speed_switch = QCheckBox('速度')
+            self.speed_switch.setToolTip('用手柄相对归零点的位移控制机械臂速度')
+            self.speed_switch.toggled.connect(self._toggle_motion)
+            motion_tools.addWidget(self.speed_switch)
+            self.motion_algorithm = RoundedComboBox()
+            for key, label in MotionPosition.ALGORITHMS:
+                self.motion_algorithm.addItem(label, key)
+            self.motion_algorithm.setToolTip('选择 IMU 位移估计算法；切换后会清除当前估计位移')
+            self.motion_algorithm.setAccessibleName('IMU 位移估计算法')
+            self.motion_algorithm.currentIndexChanged.connect(self._zero_attitude)
+            motion_tools.addWidget(self.motion_algorithm)
             motion_tools.addStretch()
             self.zero_attitude_btn = QPushButton('归零')
             self.zero_attitude_btn.setToolTip('校准并归零：保持手柄静止 1.5 秒')
@@ -478,6 +494,15 @@ class JoystickWindow(Window):
             self.task_combo.setCurrentText(self._task_name)
         self.task_combo.currentTextChanged.connect(self._on_task_changed)
         task_form.addRow("Task 配置", self.task_combo)
+        if self.gamepad:
+            self.arm_layout = RoundedComboBox()
+            self.arm_layout.addItem('Y/A上下模式', 'ya')
+            self.arm_layout.addItem('方向上下模式', 'dpad')
+            self.arm_layout.setEnabled(self._task_name == 'arm_reach')
+            self.arm_layout.currentIndexChanged.connect(
+                lambda: self.radar.set_control_mode(self.arm_layout.currentData()))
+            self.radar.set_control_mode(self.arm_layout.currentData())
+            task_form.addRow('控制模式', self.arm_layout)
 
         from ..manual_rates import ManualRates
         self.speeds = ManualRates()
@@ -625,6 +650,8 @@ class JoystickWindow(Window):
         try:
             self._task_config = load_config(task_name)
             self._task_name = task_name
+            if self.gamepad:
+                self.arm_layout.setEnabled(task_name == 'arm_reach')
             self._signal_bridge = JoystickSignalBridge(self._task_config["mappings"])
             self.status.setText(f"已切换任务配置：{task_name}")
         except Exception as exc:
@@ -750,8 +777,12 @@ class JoystickWindow(Window):
 
         self.tx_connect_btn.setText("停止发布" if self._manual_source else "断开执行端")
         self.transport_combo.setEnabled(False)
+        if self.gamepad:
+            self.arm_layout.setEnabled(False)
+            self.task_combo.setEnabled(False)
 
     def _disconnect_transport(self) -> None:
+        self._clear_alignment()
         self._trace_window.sample((), time.time())
         if self._manual_source:
             self._manual_source.close()
@@ -775,6 +806,9 @@ class JoystickWindow(Window):
             self._lsl_transport = None
         self.tx_connect_btn.setText("连接执行端")
         self.transport_combo.setEnabled(True)
+        if self.gamepad:
+            self.arm_layout.setEnabled(self._task_name == 'arm_reach')
+            self.task_combo.setEnabled(True)
         self._update_transport_fields()
         if self.transport_combo.currentData() == 'smbridge':
             self.publication_label.setText(publication_status(None))
@@ -815,19 +849,104 @@ class JoystickWindow(Window):
             self._log_event(self._logged_status)
 
     def _zero_attitude(self):
+        self.motion_position = MotionPosition(self.motion_algorithm.currentData())
         self.gyro_plot.pose.start_calibration()
         self._tick()
 
-    def _toggle_motion(self, enabled):
-        self._usb.set_motion_enabled(enabled)
+    def _toggle_motion(self):
+        attitude = self.motion_switch.isChecked()
+        speed = self.speed_switch.isChecked()
+        self.gyro_plot.setVisible(attitude)
+        self.velocity_plot.setVisible(speed)
+        self._usb.set_motion_enabled(attitude or speed)
         self._tick()
 
     def _reconnect_pad(self):
         self._usb.reconnect()
+        self.motion_position = MotionPosition(self.motion_algorithm.currentData())
         self.gyro_plot.sample(None, None, time.monotonic())
         if hasattr(self, '_regression'):
             self._regression = type(self._regression)()
         self._tick()
+
+    def _clear_alignment(self):
+        self._align_id = None
+        self._align_armed = False
+        if self._manual_source:
+            self._manual_source.gripper_align = None
+        box = getattr(self, '_align_box', None)
+        self._align_box = None
+        if box:
+            box.close()
+
+    def _alignment_tick(self, physical, online):
+        now = time.monotonic()
+        keys = {k for k,v in physical.items() if v > .05}
+        clicks = keys & {'l3','r3'}
+        prev = getattr(self,'_align_clicks',set())
+        self._align_clicks = clicks
+        tx = self._arm_transport
+        source = self._manual_source
+        available = online and (isinstance(tx, GamepadArmTransport) or (source and source.connected))
+        if not available or self._task_name != 'arm_reach':
+            self._clear_alignment()
+            return False
+        rid = getattr(self,'_align_id',None)
+        edge = clicks - prev
+        if not rid:
+            if not keys:
+                self._align_armed = True
+            if not getattr(self,'_align_armed',False) or not edge or len(keys)!=1:
+                return False
+            self._align_key = next(iter(edge))
+            self._align_id = rid = uuid.uuid4().hex
+            self._align_started = now
+            self._align_route = self._telemetry.command_route()
+            self._align_cmd = 'start'
+            self._align_box = None
+            self._log_event('L3：规划竖直向下' if self._align_key == 'l3' else 'R3：规划水平姿态')
+        rates = self.speeds.output_values(self._telemetry.control_status)
+        result = self._telemetry.atomic_snapshot(rid) or {}
+        status = result.get('status')
+        if status in ('failed','timed_out','cancelled','rejected','succeeded','timeout_stopping'):
+            self._log_event('调姿：'+(result.get('message') or status))
+            self._clear_alignment()
+            return True
+        if (keys - {self._align_key} or min(rates[:2]) <= 0 or now-self._align_started > 125
+                or self._telemetry.command_route()!=self._align_route or (not status and now-self._align_started>1.5)
+                or (status and not 0 <= time.time()-result['timestamp'] < 1.)):
+            self._align_cmd = 'cancel'
+        elif status and self._align_cmd == 'start':
+            self._align_cmd = 'keepalive'
+        message = result.get('message','')
+        if self._align_cmd == 'keepalive' and message.startswith('确认调姿：'):
+            if self._align_box is None:
+                box = self._align_box = QMessageBox(QMessageBox.Icon.Question,'调姿偏差',
+                    message+'\n接受夹爪锚点的这段位移？',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,self)
+                box.setDefaultButton(QMessageBox.StandardButton.No)
+                box.setEscapeButton(QMessageBox.StandardButton.No)
+                box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+                def answered(code):
+                    if self._align_id == rid:
+                        self._align_cmd = 'confirm' if code == QMessageBox.StandardButton.Yes else 'cancel'
+                box.finished.connect(answered)
+                if self.isMinimized():
+                    self.showNormal()
+                box.open()
+                box.raise_()
+                box.activateWindow()
+            elif self._align_key in edge:
+                self._align_box.done(QMessageBox.StandardButton.Yes)
+        mode = 'down' if self._align_key == 'l3' else 'horizontal'
+        if source:
+            source.gripper_align = (f'{rid}:{mode}:{self._align_cmd}',now)
+        else:
+            tx.align(rid, mode, self._align_cmd, rates, self._fence_rev)
+        if self._align_cmd == 'cancel':
+            self._log_event('调姿取消：未收到执行端回执，请检查转发和回传；使用 SMbridge 时需重启整个桥接进程'
+                            if not status and now-self._align_started>1.5 else '调姿取消：操作中断、反馈过期或已拒绝偏差')
+            self._clear_alignment()
+        return True
 
     def _tick(self) -> None:
         if self._manual_source:
@@ -836,20 +955,33 @@ class JoystickWindow(Window):
             physical = self._usb.poll(self._mapper.deadzone)
             self._home_stop = bool(physical.get('home') or (self._virtual_sample or {}).get('home'))
             if self._home_stop:
+                self.motion_position = MotionPosition(self.motion_algorithm.currentData())
+                self.velocity_plot.xyz = self.motion_position.command
+                self.velocity_plot.update()
                 if any(t is not None for t in (self._manual_source, self._arm_transport, self._lsl_transport)):
                     self._disconnect_transport()
                     self._log_event('Home 急停：手柄输出已关闭')
                 return
-            if isinstance(self._arm_transport, GamepadArmTransport):
+            mode = self.arm_layout.currentData() if self._task_name == 'arm_reach' else None
+            try:
+                aligning = self._alignment_tick(physical, self._usb.pad is not None and self._virtual_sample is None)
+            except (OSError, ValueError, RuntimeError) as exc:
+                self._disconnect_transport()
+                self.status.setText(f'调姿通信失败：{exc}')
+                return
+            commands = layout_fields(physical, mode) if mode else physical
+            if isinstance(self._arm_transport, GamepadArmTransport) and not aligning:
                 try:
-                    self._arm_transport.update(physical, self._usb.pad is not None,
+                    self._arm_transport.update(commands, self._usb.pad is not None,
                         self.speeds.output_values(self._telemetry.control_status), self._fence_rev)
                 except Exception as exc:
                     self._arm_transport.close()
                     self._arm_transport = None
                     self._disconnect_transport()
                     self.status.setText(f'机械臂发送失败，已断开：{exc}')
-            fields = self._virtual_sample or physical or {'idle': 1.}
+            fields = commands if self._virtual_sample is None else (
+                layout_fields(self._virtual_sample, mode) if mode else self._virtual_sample)
+            fields = fields or {'idle': 1.}
             self.radar.hardware = physical if self._virtual_sample is None else {}
             pad = self._usb.pad
             self.radar.grips = {name for key, name in ((0x224,'m1'), (0x225,'m2'))
@@ -857,12 +989,15 @@ class JoystickWindow(Window):
             self.radar.update()
             self.usb_status.setText(self._usb.status)
             motion = self._usb.motion
+            now = time.monotonic()
             pose = None
-            if motion and all(i in motion.axes for i in range(6)):
+            if (motion and motion.last_axis_at is not None and now - motion.last_axis_at <= .25
+                    and all(i in motion.axes for i in range(6))):
+                acc = tuple(motion.axes[i] for i in (0, 1, 2))
                 pose = self.gyro_plot.sample(tuple(motion.axes[i] for i in (3, 4, 5)),
-                                             tuple(motion.axes[i] for i in (0, 1, 2)), time.monotonic())
+                                             acc, now)
                 if self.gyro_plot.pose.calibration is not None:
-                    self.motion_status.setText('校准中，请保持静止')
+                    self.motion_status.setText('归零中，请保持手柄静止 1.5 秒')
                 elif pose is None:
                     self.motion_status.setText('等待稳定的重力读数')
                 else:
@@ -874,10 +1009,34 @@ class JoystickWindow(Window):
                 self.gyro_plot.sample(None, None, time.monotonic())
                 self.motion_status.setText('未收到体感数据' if self._usb.motion_enabled else '重力感应已关闭')
             self.zero_attitude_btn.setEnabled(pose is not None)
+            if pose is not None:
+                bias = self.gyro_plot.pose.bias.toTuple()
+                gyro = tuple(motion.axes[i] - 16 * bias[j]
+                             for j, i in enumerate((3, 4, 5)))
+                self.motion_position.update(self.gyro_plot.pose.rotation, acc, now,
+                                            self.gyro_plot.pose.gravity_world,
+                                            gyro)
+            else:
+                self.motion_position = MotionPosition(self.motion_algorithm.currentData())
+            command = self.motion_position.command if self.speed_switch.isChecked() else (0., 0., 0.)
+            self.velocity_plot.xyz = command
+            self.velocity_plot.update()
+            if self.speed_switch.isChecked() and pose is not None:
+                speed_text = '位移 XYZ (cm)\n' + '  '.join(f'{100*v:+.1f}' for v in self.motion_position.position.toTuple())
+                self.motion_status.setText((self.motion_status.text() + '\n' if self.motion_switch.isChecked()
+                                            else '') + speed_text)
+            if not self.motion_switch.isChecked():
+                pose = None
             if self._manual_source:
                 if self._manual_source.regression:
-                    fields = self._regression.sample(fields, pose, self._mapper.deadzone)
+                    if isinstance(self._regression, regression.GamepadRegression):
+                        fields = self._regression.sample(fields, pose, self._mapper.deadzone,
+                                                         command)
+                    else:
+                        fields = self._regression.sample(fields, pose, self._mapper.deadzone)
                     fields['pad_present'] = float(pad is not None or self._virtual_sample is not None)
+                if aligning:
+                    fields = {'pad_present': 1., 'idle': 1.}
                 self._manual_source.update_fields(fields)
                 self.publication_label.setText(publication_status(self._manual_source))
                 self.publication_label.setToolTip(self._manual_source.tls_error)

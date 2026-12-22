@@ -196,6 +196,16 @@ class GamepadArmTransport(ArmProtobufMTLSTransport):
     def active_signals(self):
         return self.motion + ((self.grip,) if self.grip else ())
 
+    def align(self, rid, mode, cmd, rates, revision):
+        self._sequence += 1
+        p = dict(task=self.task, source_id=self.source_id, sequence=self._sequence,
+                 signal='atomic', protocol_version=1, command=cmd, request_id=rid,
+                 active=[], phase='stop' if cmd == 'cancel' else 'update', timestamp=time.time(),
+                 manual_rates=rates, primitive=dict(kind='gripper_align', target='end', mode=mode))
+        if revision:
+            p['fence_revision'] = revision
+        self._publisher.push_sample([json.dumps(p)])
+
     def update(self, fields, connected, rates, revision):
         from .arm_gamepad import arm_intent
         motion, grip = arm_intent(fields)
