@@ -287,7 +287,7 @@ def run(args: Any, config: dict[str, Any], outlet: Any) -> None:
         foreground=muted,
     )
 
-    safe_gap = 0.020
+    safe_gap = None
     published_events = 0
     sequence = 0
     source_id = getattr(args, "_source_id", "bci-arm-keyboard")
@@ -327,7 +327,7 @@ def run(args: Any, config: dict[str, Any], outlet: Any) -> None:
             }
         )
 
-    def publish_session(phase: str) -> None:
+    def publish_session(phase: str, *, change_gap=False) -> None:
         publish_payload(
             {
                 "task": args.task,
@@ -335,7 +335,7 @@ def run(args: Any, config: dict[str, Any], outlet: Any) -> None:
                 "action": "session",
                 "phase": phase,
                 "active": list(state.active),
-                "safe_gap": safe_gap,
+                **({'safe_gap': safe_gap} if change_gap else {}),
                 "transport": transport_choice.get().lower(),
                 "timestamp": time(),
             }
@@ -388,20 +388,22 @@ def run(args: Any, config: dict[str, Any], outlet: Any) -> None:
 
     def draw() -> None:
         draw_section(canvas, workspace_source.latest, safe_gap)
-        gap_label.configure(text=f"safe_gap: {safe_gap * 1000:.1f} mm")
+        gap_label.configure(text='safe_gap: --' if safe_gap is None else f"safe_gap: {safe_gap * 1000:.1f} mm")
         workspace_status.configure(text=workspace_source.error)
 
     def change_gap(value: str) -> None:
         nonlocal safe_gap
+        if safe_gap is not None and float(value) == round(min(100., safe_gap * 1000), 1):
+            return
         safe_gap = float(value) / 1000
         draw()
-        publish_session("update")
+        publish_session("update", change_gap=True)
 
     gap_caption = tk.Label(reach, background=surface, foreground=muted, anchor="w")
     gap_caption.pack(fill="x", pady=(2, 0))
     bind_text(language, gap_caption, "边界间隙 / Clearance (mm)", "Boundary clearance (mm)")
     gap_slider = tk.Scale(reach, from_=0, to=100, resolution=0.1, **slider_style)
-    gap_slider.set(safe_gap * 1000)
+    gap_slider.configure(state='disabled')
     gap_slider.configure(command=change_gap)
     gap_slider.pack(fill="x", pady=(0, 8))
 
@@ -581,6 +583,7 @@ def run(args: Any, config: dict[str, Any], outlet: Any) -> None:
         root.after_idle(release_on_focus_loss)
 
     def tick() -> None:
+        nonlocal safe_gap
         nonlocal last_alive, last_workspace, alarm_blocked, last_alarm_stamp, switching
         now = time()
         control = getattr(telemetry_source, "control_status", None)
@@ -607,6 +610,10 @@ def run(args: Any, config: dict[str, Any], outlet: Any) -> None:
                 release_alarm_keys(state, publish, publish_payload, args.task, now)
         if workspace_source.latest is not last_workspace:
             last_workspace = workspace_source.latest
+            gap_slider.configure(state='normal' if last_workspace is not None else 'disabled')
+            if last_workspace is not None:
+                safe_gap = last_workspace[3]
+                gap_slider.set(safe_gap * 1000)
             draw()
         workspace_status.configure(text=workspace_source.error)
         if now - last_alive >= 0.5:

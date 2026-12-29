@@ -164,6 +164,8 @@ def draw_section(canvas, data, requested_gap, language='zh'):
         text(x0 + r * scale, y(zmin) + 24, text=f"{r:.2f}", fill="#475569")
     canvas.create_oval(x0 - 3, y(0) - 3, x0 + 3, y(0) + 3, fill="#111827")
     title = 'Vertical section' if en else '竖直截面'
+    if 'reference_yaw_deg' in section:
+        title = 'Reference slice (yaw 0°)' if en else '参考截面（方位角 0°）'
     text(x0, 14, text=f"{section['model']} · {title} / z–r", fill="#0f172a")
     text(25, 52, text="z (m)", fill="#475569")
     text(x0, height - 40, text="±r (m) · Gray: envelope  Blue: clearance region" if en else "径向距离 ±r (m) · 灰：包络  蓝：间隙内缩区", fill="#475569")

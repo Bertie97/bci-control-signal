@@ -157,6 +157,39 @@ def test_real_qt_recovery_button(monkeypatch, accept, expires, expected):
         assert (starts[0]['token'], starts[0]['stage'], starts[0]['fence_revision']) == (4, 1, revision(scene))
 
 
+def test_gap_edit_redraws_without_echoing_workspace_updates(monkeypatch):
+    from PySide6.QtWidgets import QDoubleSpinBox
+
+    app = application()
+    existing = set(app.topLevelWidgets())
+    workspace = SimpleNamespace(latest=None, error='', close=lambda: None)
+    telemetry_type = qt_arm.TelemetrySource
+    monkeypatch.setattr(qt_arm, 'TelemetrySource', lambda *args: telemetry_type(*args, discover=False))
+    monkeypatch.setattr(qt_arm, 'WorkspaceSource', lambda *_: workspace)
+    monkeypatch.setattr(qt_arm.fence_store, 'load', empty_scene)
+    drawn, sent = [], []
+    monkeypatch.setattr(qt_arm, 'draw_section', lambda _, data, gap, lang: drawn.append(gap))
+
+    def exercise(*_):
+        window = next(w for w in app.topLevelWidgets() if w not in existing and isinstance(w, qt_arm.Window) and w.isVisible())
+        try:
+            gap = next(s for s in window.findChildren(QDoubleSpinBox) if s.suffix() == ' mm')
+            assert not gap.isEnabled()
+            workspace.latest = (None, None, None, .02)
+            next(t for t in window.findChildren(qt_arm.QTimer) if t.interval() == 1000).timeout.emit()
+            assert gap.isEnabled() and gap.value() == 20 and drawn[-1] == .02
+            assert not any('safe_gap' in p for p in sent)
+            gap.setValue(25)
+            assert drawn[-1] == .025
+            assert [p['safe_gap'] for p in sent if 'safe_gap' in p] == [.025]
+        finally:
+            window.close()
+
+    monkeypatch.setattr(QApplication, 'exec', exercise)
+    args = SimpleNamespace(lang='en', task='arm_reach', _source_id='fixture', interval=1)
+    qt_arm.run(args, keyboard_lsl.load_config(args.task), SimpleNamespace(push_sample=lambda s: sent.append(json.loads(s[0]))))
+
+
 def test_qt_sketch_switch_confirm_and_persist(tmp_path):
     from bci_control_signal.fence.editor import FenceEditor
     app = application()

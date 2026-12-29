@@ -858,7 +858,7 @@ def run(args, config, outlet):
     gap.setRange(0, 100)
     gap.setDecimals(1)
     gap.setSingleStep(0.1)
-    gap.setValue(20)
+    gap.setEnabled(False)
     gap.setSuffix(" mm")
     gap.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
     gap.lineEdit().setFocusPolicy(Qt.FocusPolicy.ClickFocus)
@@ -868,6 +868,7 @@ def run(args, config, outlet):
     left.addLayout(gap_row)
     slider = QSlider(Qt.Orientation.Horizontal)
     slider.setRange(0, 1000)
+    slider.setEnabled(False)
     slider.setValue(round(gap.value() * 10))
     slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
     slider.valueChanged.connect(lambda v: gap.setValue(v / 10))
@@ -990,14 +991,14 @@ def run(args, config, outlet):
         )
         key_groups.update_active(state.active)
 
-    def session(phase):
+    def session(phase, *, change_gap=False):
         send(
             dict(
                 signal="control_session",
                 action="session",
                 phase=phase,
                 active=list(state.active),
-                safe_gap=gap.value() / 1000,
+                **({'safe_gap': gap.value() / 1000} if change_gap else {}),
                 fence_scene=scene,
                 transport=transport.currentText().lower(),
                 motion_mode=('follow','canfd_low')[follow.currentIndex()],
@@ -1212,12 +1213,12 @@ def run(args, config, outlet):
     def draw():
         draw_section(area, workspace.latest, gap.value() / 1000, language.language)
 
-    def adjust():
+    def adjust(*, change_gap=False):
         draw()
-        session("update")
+        session("update", change_gap=change_gap)
 
     speeds.changed.connect(adjust)
-    gap.valueChanged.connect(adjust)
+    gap.valueChanged.connect(lambda _: adjust(change_gap=True))
     trace_window = Traces(window, telemetry, [v['signal'] for m in (config['mappings'], TOOL_MAPPING) for v in m.values()], 'zh' if args.lang == 'ch' else 'en')
     mtls_button = None
     if protocol == 'SMBRIDGE':
@@ -1497,6 +1498,13 @@ def run(args, config, outlet):
         workspace_frame = (id(workspace.latest),area.width(),area.height())
         if workspace_frame != last_workspace:
             last_workspace = workspace_frame
+            gap.setEnabled(workspace.latest is not None)
+            slider.setEnabled(workspace.latest is not None)
+            if workspace.latest is not None and not gap.hasFocus() and not slider.isSliderDown():
+                gap.blockSignals(True)
+                gap.setValue(workspace.latest[3] * 1000)
+                slider.setValue(round(gap.value() * 10))
+                gap.blockSignals(False)
             draw()
         workspace_status.setText(workspace.error)
         speeds.refresh_limits(telemetry.control_status)
