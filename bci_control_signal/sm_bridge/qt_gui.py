@@ -590,6 +590,7 @@ def configured_output_catalog(config):
 
 
 class BridgeGUI(Window):
+    MANUAL_STOP = '操作员点击停止'
     report = Signal(str)
     connection = Signal(str, str)
     samples = Signal(dict)
@@ -628,10 +629,12 @@ class BridgeGUI(Window):
             self.restore_profile(name if name in NAMES else 'input')
         self.live_sources = None
         self.listener = None
+        self._locked_listener = None
         self.sent.connect(lambda values: setattr(self,'last_sent',values))
         self.protocol_catalog, self.descriptions = configured_output_catalog(self.config)
         self.en = lang == "en"
         self.worker = None
+        self.stop_reason = ''
         self.connection_status = ("stopped", "")
         self.input_monitor = LSLValueMonitor(
             lambda: {
@@ -1286,9 +1289,11 @@ class BridgeGUI(Window):
         self.header_start.setText((("中断", "Interrupt") if self.worker else ("启动", "Start"))[self.en])
         if self.tls_mode:
             self.header_start.setText((('停止监听','Stop listening') if self.listener else ('启动监听','Start listening'))[self.en])
-            self.header_start.setEnabled(not (self.worker and self.listener))
+            if self.worker or self.listener is None:
+                self._locked_listener = self.listener
+            self.header_start.setEnabled(self.listener is None or self.listener is not self._locked_listener)
             self.start.setText((('停止发布','Stop publishing') if self.worker else ('启动发布','Start publishing'))[self.en])
-        self.header_start.setStyleSheet(start_style)
+        self.header_start.setStyleSheet('QPushButton {' + start_style + '} QPushButton:disabled {background:#dedede;color:#666;}')
         self.render_connection()
         for side, (lst, items) in enumerate(
             zip(self.lists, [self.config.mappings, self.config.outputs], strict=True)
@@ -2043,7 +2048,7 @@ class BridgeGUI(Window):
 
     def toggle_listener(self):
         if self.listener:
-            if self.worker: return
+            if self.worker or self.listener is self._locked_listener: return
             self.listener.cancel()
             return
         if not self.tls_options:
@@ -2117,7 +2122,7 @@ class BridgeGUI(Window):
 
     def start_stop(self):
         if self.worker:
-            self.stop_reason = '操作员点击停止'
+            self.stop_reason = self.MANUAL_STOP
             self.stop.set()
             self.select_source.setEnabled(False)
             self.start.setText(("正在中断", "Interrupting")[self.en])
@@ -2186,11 +2191,14 @@ class BridgeGUI(Window):
     def finished(self):
         self.graph.set_current_state('')
         if self.tls_mode:
+            if self.stop_reason == self.MANUAL_STOP:
+                self._locked_listener = None
             self.last_sent = {}
             self.latest = {}
         self.worker = None
         self.start.setEnabled(True)
-        self.header_start.setEnabled(True)
+        if not self.tls_mode:
+            self.header_start.setEnabled(True)
         self.refresh()
         if getattr(self, "closing", False):
             self.close()

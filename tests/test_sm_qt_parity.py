@@ -19,12 +19,49 @@ def test_tls_error_detail_listener_lock_and_tolerance(tmp_path):
         path = tmp_path/'bridge.json'
         cfg.save(path)
         assert cfg.load(path).latency_multiplier == 5
-        ui.listener = ui.worker = object()
-        ui.refresh()
-        assert not ui.header_start.isEnabled()
-        ui.worker = None
+        from concurrent.futures import Future
+        ui.listener = Future()
         ui.refresh()
         assert ui.header_start.isEnabled()
+        ui.worker = object()
+        ui.refresh()
+        assert not ui.header_start.isEnabled()
+        ui.finished()
+        assert not ui.header_start.isEnabled()
+        ui.toggle_listener()
+        assert not ui.listener.cancelled()
+        ui.listener.set_result(None)
+        ui.redraw()
+        assert ui.header_start.isEnabled()
+        assert ui.header_start.text() == '启动监听'
+    finally:
+        ui.worker = ui.listener = None
+        ui.close()
+
+
+def test_manual_publish_stop_unlocks_active_listener():
+    from concurrent.futures import Future
+    from threading import Event
+    from bci_control_signal.qt_ui import application
+    from bci_control_signal.sm_bridge.qt_gui import BridgeGUI
+    from bci_control_signal.sm_bridge.tls_runtime import default_tls_config
+
+    app = application()
+    ui = BridgeGUI(default_tls_config())
+    try:
+        ui.listener = Future()
+        ui.worker = object()
+        ui.stop = Event()
+        ui.refresh()
+        ui.start.click()
+        assert ui.stop.is_set()
+        assert not ui.header_start.isEnabled()
+        ui.finished()
+        assert ui.header_start.isEnabled()
+        assert ui.header_start.text() == '停止监听'
+        assert not ui.listener.done()
+        ui.header_start.click()
+        assert ui.listener.cancelled()
     finally:
         ui.worker = ui.listener = None
         ui.close()
