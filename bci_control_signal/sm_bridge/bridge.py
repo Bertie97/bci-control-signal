@@ -80,6 +80,11 @@ class OutputSignal:
     value_input: str = ""
     automatic: bool = False
     component: str = ''
+    hand: str = 'right'
+
+    def __post_init__(self):
+        if self.hand not in ('left', 'right'):
+            raise ValueError('hand must be left or right')
 
 
 def regression_outputs(config):
@@ -974,6 +979,8 @@ def map_action(
         "timestamp": time.time(),
     }
     payload.update(template)
+    if task.startswith('arm') or task == 'pneumatic_glove':
+        payload['hand'] = getattr(item, 'hand', 'right')
     if output_action.startswith('action:'):
         payload.update(signal=output_action, active=[output_action], phase='update')
     return payload

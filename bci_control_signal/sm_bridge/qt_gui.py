@@ -1694,6 +1694,8 @@ class BridgeGUI(Window):
             return '法兰中心固定 · ' + ('末端朝下' if action.endswith(':down') else '保持 yaw 调平')
         definition = self.descriptions.get(action, {})
         text = definition.get('preview') or action
+        if row and action and self.config.policy_config.get('profile') == 'gamepad_glove':
+            text = {'left': ('左手', 'Left'), 'right': ('右手', 'Right')}[row.hand][self.en] + ' · ' + text
         parameter = definition.get('parameter')
         if parameter:
             value = ('□' if row is None else f'输入[{row.value_input}]' if row.value_input else f'{row.value:g}')

@@ -406,6 +406,40 @@ def test_bridge_reads_signed_regression_then_stale_zero(manual_certs, name, labe
         source.close()
 
 
+def test_gamepad_glove_bridge_routes_raw_inputs_and_releases(manual_certs, monkeypatch):
+    from threading import Event
+    from bci_control_signal.joystick.gamepad_widget import GAMEPAD_FIELDS
+    from bci_control_signal.sm_bridge import tls_runtime as rt
+    from bci_control_signal.sm_bridge.control_profiles import FINGER_ACTIONS, apply_profile
+
+    cfg = rt.default_tls_config()
+    apply_profile(cfg, 'gamepad_glove')
+    source = ManualSource('127.0.0.1', 0, manual_certs/'host', 'manual-gamepad', labels=GAMEPAD_FIELDS)
+    args = SimpleNamespace(host='127.0.0.1', port=source.port, server_name='localhost', certs=manual_certs/'bridge', mapping=None)
+    stop = Event()
+    seen = []
+    class Channel:
+        fields = ('IDLE', *FINGER_ACTIONS)
+        descriptions = {}
+        glove_hands = {'left','right'}
+        def send(self, _, *, glove_commands):
+            seen.append(glove_commands)
+            if len(seen) == 1:
+                source.update_fields({'left_stick_down':.4, 'left_stick_left':.3, 'r2':.1})
+            elif glove_commands == {'left':'thumb_bend', 'right':'middle_bend'}:
+                source.update_fields({})
+            elif len(set(tuple(sorted(v.items())) for v in seen)) > 1 and set(glove_commands.values()) == {'IDLE'}:
+                stop.set()
+        def close(self): pass
+    monkeypatch.setattr(rt, 'ArmChannel', lambda _: Channel())
+    try:
+        asyncio.run(asyncio.wait_for(rt.bridge(args, '', stop=stop, config=cfg), 4))
+        assert seen[0] == seen[-1] == {'left':'IDLE', 'right':'IDLE'}
+        assert {'left':'thumb_bend', 'right':'middle_bend'} in seen
+    finally:
+        source.close()
+
+
 def test_bridge_reads_manual_input_and_stale_idle(manual_certs):
     tmp_path = manual_certs
     source = ManualSource('127.0.0.1', 0, tmp_path / 'host', 'manual-joystick')

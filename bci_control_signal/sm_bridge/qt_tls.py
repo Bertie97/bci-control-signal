@@ -1,5 +1,6 @@
 """Session-only settings. Neither QR secrets nor key passwords enter QSettings."""
 from types import SimpleNamespace
+from functools import partial
 from PySide6.QtCore import QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
@@ -25,7 +26,7 @@ from ..mtls import (
     upstream_identity_status,
     default_local_pairing_dir, ensure_local_pairing, probe_peripheral_mtls,
 )
-from ..qt_mtls import DownstreamMTLSFields
+from ..qt_mtls import DialogJob, DownstreamMTLSFields, reserve_error_space
 from .paired_arm import endpoint_configs, probe_pairing
 from .tls_settings import DEFAULT_CLOCK_PORT, downstream_ports
 
@@ -116,7 +117,10 @@ def configure(parent, previous, en, *, include_upstream: bool = True, input_only
         up_error_label.setWordWrap(True)
         up_error_label.setStyleSheet('color: #c24141; font-size: 11px;')
         up_error_label.setVisible(False)
+        reserve_error_space(up_error_label)
         identity_layout.addWidget(up_error_label)
+        discovery_job = DialogJob(d)
+        auth_job = DialogJob(d)
 
         discovered_map: dict[str, tuple[int, str]] = {}
         def selected_address():
@@ -162,19 +166,21 @@ def configure(parent, previous, en, *, include_upstream: bool = True, input_only
                 )
             status_label.setText(f'{id_text}\n{host_text}')
 
-        def refresh_upstream_auth() -> bool:
+        def refresh_upstream_auth():
             selected = selected_address()
             target_port = port.value()
             target_dns = dns.text().strip()
             pw = password.text() if password is not None else ''
-            ok, err = probe_upstream_mtls(
+            auth_job.start(partial(probe_upstream_mtls,
                 certs_dir,
                 selected,
                 target_port,
                 server_name=target_dns,
                 password=pw,
                 timeout=0.2,
-            )
+            ), lambda result, error: show_auth(selected, target_port, *(result or (False, error))))
+
+        def show_auth(selected, target_port, ok, err):
             color = '#1e9e5a' if ok else '#c24141'
             up_indicator.setStyleSheet(f'color: {color}; font-size: 14px;')
             endpoint = f'{selected}:{target_port}' if selected else t('未指定主机', 'no host')
@@ -196,12 +202,16 @@ def configure(parent, previous, en, *, include_upstream: bool = True, input_only
                 else:
                     up_error_label.clear()
                     up_error_label.setVisible(False)
-            d.adjustSize()
-            return ok
 
         def refresh_hosts() -> None:
+            discovery_job.start(partial(discover_upstream_tls_hosts, port=port.value(), role='robotarm'), show_hosts)
+
+        def show_hosts(discovered, error):
+            if error is not None:
+                refresh_btn.setToolTip(error)
+                schedule_probe()
+                return
             current = selected_address()
-            discovered = discover_upstream_tls_hosts(port=port.value(), role='robotarm')
             discovered_map.clear()
             host_combo.blockSignals(True)
             host_combo.clear()
@@ -307,6 +317,7 @@ def configure(parent, previous, en, *, include_upstream: bool = True, input_only
         probe_timer.timeout.connect(refresh_upstream_auth)
 
         def schedule_probe(*_):
+            auth_job.invalidate()
             probe_timer.stop()
             up_error_label.hide()
             if selected_address():
@@ -325,6 +336,7 @@ def configure(parent, previous, en, *, include_upstream: bool = True, input_only
 
         gen_req_btn.clicked.connect(generate_request)
         open_certs.clicked.connect(open_identity_dir)
+        refresh_identity_status()
         refresh_hosts()
         upstream_auto_timer = QTimer(d)
         upstream_auto_timer.setInterval(2000)
@@ -376,7 +388,7 @@ def configure(parent, previous, en, *, include_upstream: bool = True, input_only
         form,
         en,
         host=old.arm_host if old else '127.0.0.1',
-        probe=lambda cfg, timeout: probe_outputs(cfg, timeout, keyboard_relay=mode.currentData()), multi_port=True,
+        async_probe_factory=lambda: partial(probe_outputs, keyboard_relay=mode.currentData()), multi_port=True,
         port=old.arm_port if old else 18765,
         key_path=getattr(old, 'arm_key', None),
         cert_path=getattr(old, 'arm_cert', None),

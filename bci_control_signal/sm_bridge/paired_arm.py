@@ -108,6 +108,7 @@ class OutputGroup:
             if any(c.descriptions != self.descriptions or c.fields != self.fields for c in self.channels):
                 raise PairingError('多个下游的输出目录不一致，未开始发布')
             self.duplex = all(c.duplex for c in self.channels)
+            self.glove_hands = set().union(*(getattr(c, 'glove_hands', set()) for c in self.channels))
             self.catalog_editor = None
         except BaseException:
             self.pool.shutdown(wait=True)
@@ -118,24 +119,33 @@ class OutputGroup:
 
     def send(self, command, **kwargs):
         stamp = time.time_ns() // 1000
-        futures = [self.pool.submit(c.send, command, timestamp_us=stamp, **kwargs) for c in self.channels]
+        target = kwargs.get('hand', 'right')
+        selected = [i for i,c in enumerate(self.channels) if kwargs.get('glove_commands') is not None
+                    or (getattr(c, 'arm_hand', None) or 'right') == target]
+        if not selected and (command != 'IDLE' or kwargs.get('request_id') or kwargs.get('gripper_align')):
+            raise PairingError(f'没有 {target} 侧接收端')
+        futures = [self.pool.submit(c.send, command, timestamp_us=stamp, **kwargs) if i in selected else
+                   self.pool.submit(c.send, 'IDLE', timestamp_us=stamp, hand=getattr(c, 'arm_hand', None) or 'right')
+                   for i,c in enumerate(self.channels)]
         wait(futures)
         batches = [f.result() for f in futures]
         request_id = kwargs.get('request_id')
-        if request_id != self.request_id:
-            self.request_id = request_id
+        if (request_id, target) != self.request_id:
+            self.request_id = (request_id, target)
             self.succeeded.clear()
         if not request_id:
-            return batches[0]
+            return batches[selected[0]] if selected else []
 
         # Ordinary telemetry is primary-only; an atomic success needs every peer.
         feedback = []
         success = None
         for i, batch in enumerate(batches):
+            if i not in selected:
+                continue
             for raw in batch or ():
                 item = json.loads(raw)
                 if item.get('event') != 'atomic_status' or item.get('request_id') != request_id:
-                    if i == 0:
+                    if i == selected[0]:
                         feedback.append(raw)
                 elif item['status'] == 'succeeded':
                     self.succeeded.add(i)
@@ -144,7 +154,7 @@ class OutputGroup:
                     self.succeeded.discard(i)
                     item['message'] = f"{self.endpoints[i]}: {item.get('message') or item['status']}"
                     feedback.append(json.dumps(item, ensure_ascii=False))
-        if success and len(self.succeeded) == len(self.channels):
+        if success and self.succeeded == set(selected):
             feedback.append(success)
         return feedback
 
@@ -207,6 +217,8 @@ class ArmChannel:
         self.fence_revision = None
         self.fields = ()
         self.descriptions = {}
+        self.glove_hands = set()
+        self.arm_hand = None
         self.catalog_editor = None
         if getattr(args, 'discover_fields', False) or self.sock.selected_alpn_protocol() == 'sm-pair/6':
             try:
@@ -228,6 +240,15 @@ class ArmChannel:
                     capability = fields.get('IDLE', {}).get('catalog', {})
                     if not isinstance(capability, dict):
                         raise PairingError('Invalid catalog capabilities')
+                    if 'arm_hand' in capability:
+                        self.arm_hand = capability.pop('arm_hand')
+                        if self.arm_hand not in ('left','right'):
+                            raise PairingError('Invalid arm hand')
+                    if 'glove_hand' in capability:
+                        hand = capability.pop('glove_hand')  # Endpoint identity, not part of the shared action catalog.
+                        if hand not in ('left', 'right'):
+                            raise PairingError('Invalid glove hand')
+                        self.glove_hands.add(hand)
                     if self.fence_revision:
                         self.catalog_editor = capability.get('catalog_editor')
                     for description in fields.values():
@@ -253,7 +274,20 @@ class ArmChannel:
         self.duplex = self.sock.selected_alpn_protocol() in ('sm-pair/5','sm-pair/6')
         self.last_rates = self.last_source = None
 
-    def send(self, command, *, manual_rates=None, source_id=None, parameter=None, request_id=None, speed_percent=None, xyz=None, angular=None, catalog_edit=None, drone_xyz=None, gripper_align=None, timestamp_us=None):
+    def send(self, command, *, manual_rates=None, source_id=None, parameter=None, request_id=None, speed_percent=None, xyz=None, angular=None, catalog_edit=None, drone_xyz=None, gripper_align=None, timestamp_us=None, hand='right', glove_commands=None):
+        if glove_commands is not None:
+            if not self.glove_hands:
+                raise PairingError('下游未声明手套侧别')
+            hand, = self.glove_hands
+            command = glove_commands[hand]
+        if hand not in ('left', 'right'):
+            raise ValueError('hand must be left or right')
+        if not getattr(self, 'glove_hands', None):
+            side = getattr(self, 'arm_hand', None) or 'right'
+            if command == 'IDLE' and not (gripper_align or request_id):
+                hand = side
+            elif hand != side:
+                raise PairingError(f'指令为 {hand}，接收端为 {side}；左臂须声明 arm_hand=left')
         if getattr(self, 'catalog_only', False):
             raise ValueError('只读目录连接不能发布指令')
         names = ARM_ACTION_NAMES
@@ -288,6 +322,7 @@ class ArmChannel:
         msg.decoder.type = wire.DEC_CONTROL_CLASSIFICATION
         self.seq += 1
         sample = msg.decoder.classification
+        sample.stream.extra['hand'] = hand
         if gripper_align:
             if command != 'IDLE' or not self.descriptions.get('IDLE',{}).get('gripper_align'):
                 raise ValueError('机械臂接收端不支持调姿，请更新后重启')
@@ -344,6 +379,7 @@ class ArmChannel:
     def close(self):
         try:
             if not self.catalog_only:
-                self.send('IDLE', manual_rates=self.last_rates, source_id=self.last_source)
+                self.send('IDLE', manual_rates=self.last_rates, source_id=self.last_source,
+                          hand=next(iter(self.glove_hands), 'right'))
         finally:
             self.sock.close()

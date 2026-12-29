@@ -1,6 +1,7 @@
 """Reusable Qt widgets for peripheral downstream mTLS configuration."""
 
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QFileDialog,
@@ -24,6 +25,52 @@ from .mtls import (
 from .sm_bridge.qt_certificates import CertificateDialog
 
 
+class DialogJob:
+    """Run serial network checks; deliver only the latest result on the UI thread."""
+
+    def __init__(self, dialog):
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.future = None
+        self.timer = QTimer(dialog)
+        self.timer.setInterval(25)
+        self.timer.timeout.connect(self.poll)
+        dialog.finished.connect(self.close)
+
+    def invalidate(self):
+        self.timer.stop()
+        if self.future is not None:
+            self.future.cancel()
+        self.future = self.callback = None
+
+    def start(self, work, callback):
+        self.invalidate()
+        self.future = self.pool.submit(work)
+        self.callback = callback
+        self.timer.start()
+
+    def poll(self):
+        if self.future is not None and self.future.done():
+            future, callback = self.future, self.callback
+            self.invalidate()
+            try:
+                result = future.result()
+            except Exception as exc:
+                callback(None, str(exc))
+            else:
+                callback(result, None)
+
+    def close(self):
+        self.invalidate()
+        self.pool.shutdown(wait=False, cancel_futures=True)
+
+
+def reserve_error_space(label):
+    label.setFixedHeight(label.fontMetrics().lineSpacing() * 2 + 4)
+    policy = label.sizePolicy()
+    policy.setRetainSizeWhenHidden(True)
+    label.setSizePolicy(policy)
+
+
 class DownstreamMTLSFields:
     """Unified downstream mTLS form rows shared by arm, drone, and glove panels.
 
@@ -43,12 +90,15 @@ class DownstreamMTLSFields:
         cert_path: Path | None = None,
         ca_path: Path | None = None,
         probe=None,
+        async_probe_factory=None,
         multi_port=False,
         resize_on_change: bool = True,
     ) -> None:
         self.dialog = dialog
         self.en = en
         self.probe = probe
+        self.probe_factory = async_probe_factory
+        self.job = DialogJob(dialog) if async_probe_factory else None
         self.resize_on_change = resize_on_change
         t = lambda zh, eng: eng if en else zh
 
@@ -94,6 +144,8 @@ class DownstreamMTLSFields:
         self.error_label.setWordWrap(True)
         self.error_label.setStyleSheet("color: #c24141; font-size: 11px;")
         self.error_label.setVisible(False)
+        if self.job:
+            reserve_error_space(self.error_label)
         summary_vbox.addWidget(self.error_label)
 
         self.summary_container = summary_container
@@ -197,6 +249,8 @@ class DownstreamMTLSFields:
         self.retry.setSingleShot(True)
         self.retry.setInterval(1000)
         self.retry.timeout.connect(self._retry_probe)
+        if self.job:
+            dialog.finished.connect(self.retry.stop)
         self.refresh_connection_status()
 
     def _retry_probe(self):
@@ -223,7 +277,18 @@ class DownstreamMTLSFields:
             key_path=self.paths["key_path"],
             password=self.password.text(),
         )
-        ok, err = (self.probe or probe_peripheral_mtls)(cfg, timeout=0.15)
+        if self.job:
+            probe = self.probe_factory()
+            self.status_label.setText(t(f'正在检测 ({h}:{p})', f'Checking ({h}:{p})'))
+            self.indicator.setStyleSheet('color: gray;')
+            self.error_label.hide()
+            self.job.start(lambda: probe(cfg, timeout=0.15),
+                           lambda result, error: self._apply_result(h, p, *(result or (False, error))))
+            return False
+        return self._apply_result(h, p, *(self.probe or probe_peripheral_mtls)(cfg, timeout=0.15))
+
+    def _apply_result(self, h, p, ok, err):
+        t = lambda zh, eng: eng if self.en else zh
         if isinstance(err, ConnectionRefusedError):
             detail = t('TCP 连接被拒绝，尚未进行证书认证。请确认接收端已启动且监听此地址和端口。',
                        'TCP connection refused before certificate authentication. Check that the receiver is listening at this address and port.')
@@ -258,7 +323,7 @@ class DownstreamMTLSFields:
             else:
                 self.error_label.clear()
                 self.error_label.setVisible(False)
-        if self.resize_on_change:
+        if self.resize_on_change and not self.job:
             self.dialog.adjustSize()
 
     def validate_and_build(self) -> PeripheralMTLSConfig:

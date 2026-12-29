@@ -3,6 +3,7 @@ from copy import deepcopy
 from .evidence import FIVE_INPUTS, condition, describe, install_five_way, migrate_sweeps
 
 NAMES = {'input':'图与输出预设', 'five':'机械臂5路控制', 'claw':'机械臂二维抓娃娃',
+         'gamepad_glove':'气动手套（双手手柄）',
          'gamepad_classification':'实体手柄（分类版）', 'gamepad_regression':'实体手柄（回归版）',
          'drone_classification':'无人机（分类版）', 'drone_regression':'无人机（回归版）'}
 
@@ -30,6 +31,17 @@ GAMEPAD_COMMANDS = {
 }
 
 DRONE_DIRECTIONS = ('forward','backward','left','right','ascend','descend','yaw_left','yaw_right')
+
+FINGER_ACTIONS = ('thumb_bend', 'index_bend', 'middle_bend', 'ring_bend', 'little_bend')
+
+
+def glove_commands(cfg, rows, values):
+    active = {'left': set(), 'right': set()}
+    for state, source in cfg.policy_config['state_inputs'].items():
+        row = rows.get(state)
+        if row and row.enabled and row.action in FINGER_ACTIONS and values.get(source, 0.) > 0:
+            active[row.hand].add(row.action)
+    return {hand: next(iter(actions)) if len(actions) == 1 else 'IDLE' for hand, actions in active.items()}
 
 
 def migrate_drone_directions(cfg):
@@ -78,6 +90,11 @@ def sync_input_profile(cfg):
 
 def apply_profile(cfg, name):
     from .bridge import ActionMapping, BridgeConfig, OutputSignal, regression_outputs
+    if name == 'gamepad_glove':
+        from .presets import load_preset
+        preset = load_preset(name)
+        cfg.policy_type, cfg.policy_config, cfg.outputs = preset.policy_type, preset.policy_config, preset.outputs
+        return
     if name == 'gamepad_classification':
         from ..joystick.gamepad_widget import GAMEPAD_FIELDS
         cfg.policy_type = 'classification_state_machine'
@@ -170,6 +187,11 @@ def validate_profile(cfg, labels=None):
     p = cfg.policy_config
     migrate_claw(cfg)
     if not p.get('profile') or p['profile'] == 'gamepad_regression':
+        return
+    if p['profile'] == 'gamepad_glove':
+        required = set(p['state_inputs'].values()) - {''}
+        if labels is not None and not required.issubset(labels):
+            raise InputMismatch('气动手套预设需要完整的手柄分类输入', sorted(required))
         return
     if p['profile'] == 'gamepad_classification':
         if labels is not None and ('idle' not in labels or not set(labels).intersection(GAMEPAD_COMMANDS)):

@@ -403,6 +403,9 @@ async def bridge(args, password, *, stop=None, report=None, sent=None, config=No
     validate_profile(cfg)
     claw = cfg.policy_config.get('profile') == 'claw'
     gamepad = cfg.policy_config.get('profile') == 'gamepad_regression'
+    glove = cfg.policy_config.get('profile') == 'gamepad_glove'
+    if glove and args.mapping:
+        raise ValueError('气动手套预设使用带手别的输出规则，不支持外部动作映射')
     drone_profile = cfg.policy_config.get('profile') in ('drone_classification', 'drone_regression')
     drone_regression = cfg.policy_config.get('profile') == 'drone_regression'
     completion = False
@@ -526,7 +529,7 @@ async def bridge(args, password, *, stop=None, report=None, sent=None, config=No
                 return
         elif target_source_id and cls_preview.stream.source_id != target_source_id:
             return
-        if regression and cfg.policy_config.get('profile') == 'gamepad_classification':
+        if regression and (glove or cfg.policy_config.get('profile') == 'gamepad_classification'):
             raise ValueError('实体手柄（分类版）需要上游选择分类输出，而不是回归输出')
         if not regression and sources is None:
             validate_profile(cfg, cls_preview.action_names)
@@ -544,7 +547,7 @@ async def bridge(args, password, *, stop=None, report=None, sent=None, config=No
             if gamepad and regression and ('droll' in values or ('dphi' in values and 'dpsi' not in values)):
                 raise ValueError('手柄姿态字段版本不匹配：新版 dphi 为滚转，须同时声明 dpsi 偏航')
             if sources is None and (cfg.policy_config.get('profile') == 'input' or
-                    ((gamepad or drone_profile or cfg.policy_config.get('profile') == 'gamepad_classification') and
+                    ((gamepad or glove or drone_profile or cfg.policy_config.get('profile') == 'gamepad_classification') and
                      (not cfg.mappings or {m.signal for m in cfg.mappings} == FIVE_INPUTS))):
                 cfg.mappings = [ActionMapping(k,'left',k) for k in cls.action_names]
                 refresh_rows()
@@ -638,6 +641,10 @@ async def bridge(args, password, *, stop=None, report=None, sent=None, config=No
                     options.arm_port = int(options.arm_port)
                 channel = await asyncio.to_thread(ArmChannel, options)
             fields = channel.fields
+            if glove:
+                from .control_profiles import FINGER_ACTIONS, glove_commands
+                if not getattr(channel, 'glove_hands', None) or not set(FINGER_ACTIONS).issubset(fields):
+                    raise PairingError('下游未声明手套侧别和五指动作，请连接新版气动手套接收端')
             if gamepad:
                 desc = channel.descriptions.get('gamepad_xyz', {})
                 if (desc.get('angular_fields') != ['dtheta','dphi','dpsi'] or
@@ -676,6 +683,18 @@ async def bridge(args, password, *, stop=None, report=None, sent=None, config=No
             if sources is not None:
                 sync_selection()
             now=time.monotonic(); stale=now-last>cfg.stale_after_s
+            if glove:
+                # Use physical amplitudes, not class probabilities (which can all be nonzero).
+                values = {} if first_output or stale or model is None else scalar_values
+                commands = glove_commands(cfg, rows, values)
+                await asyncio.to_thread(channel.send, 'IDLE', glove_commands=commands)
+                if sent:
+                    sent({r.signal: 1. for r in rows.values() if r.hand in channel.glove_hands and
+                          commands[r.hand] != 'IDLE' and commands[r.hand] == r.action and
+                          values.get(cfg.policy_config['state_inputs'].get(r.signal), 0.) > 0})
+                first_output = False
+                await asyncio.sleep(1/min(max(cfg.output_rate_hz,10),100))
+                continue
             if claw and stale and last:
                 raise ValueError('抓娃娃输入中断，须重新启动并初始化')
             if action_fault and sources is not None and sources.reinitialize.is_set():
@@ -716,6 +735,8 @@ async def bridge(args, password, *, stop=None, report=None, sent=None, config=No
                 key = 'IDLE'
             command = key if key == 'IDLE' or value == 1 else {key: value, 'IDLE': 1-value}
             kwargs = {'parameter':parameter} if parameter is not None and key!='IDLE' else {}
+            if row and row.hand != 'right':
+                kwargs['hand'] = row.hand
             axes_values = {r.component: (scalar_values.get(r.value_input) if r.enabled and r.value_input else 0.)
                            for r in axis_rows}
             translation_ready = all(axes_values.get(k) is not None for k in ('dx','dy','dz'))

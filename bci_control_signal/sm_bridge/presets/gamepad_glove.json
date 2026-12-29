@@ -1,0 +1,38 @@
+{
+  "task": "arm_five",
+  "output_stream_type": "Classification",
+  "output_stream_name": "Paired pneumatic gloves",
+  "output_protocol_path": "classification-v1",
+  "policy_type": "classification_state_machine",
+  "policy_config": {
+    "profile": "gamepad_glove", "graph_enabled": false,
+    "state_inputs": {
+      "idle": "idle", "r3": "r3", "r1": "r1", "r2": "r2", "y": "y", "b": "b",
+      "right_stick_up": "right_stick_up", "right_stick_down": "right_stick_down",
+      "right_stick_left": "right_stick_left", "right_stick_right": "right_stick_right",
+      "l3": "l3", "l1": "l1", "l2": "l2", "dpad_up": "dpad_up", "dpad_left": "dpad_left",
+      "left_stick_up": "left_stick_up", "left_stick_down": "left_stick_down",
+      "left_stick_left": "left_stick_left", "left_stick_right": "left_stick_right"
+    }
+  },
+  "outputs": [
+    {"signal":"r3", "hand":"right", "action":"thumb_bend", "value":1},
+    {"signal":"right_stick_up", "hand":"right", "action":"thumb_bend", "value":1},
+    {"signal":"right_stick_down", "hand":"right", "action":"thumb_bend", "value":1},
+    {"signal":"right_stick_left", "hand":"right", "action":"thumb_bend", "value":1},
+    {"signal":"right_stick_right", "hand":"right", "action":"thumb_bend", "value":1},
+    {"signal":"r1", "hand":"right", "action":"index_bend", "value":1},
+    {"signal":"r2", "hand":"right", "action":"middle_bend", "value":1},
+    {"signal":"y", "hand":"right", "action":"ring_bend", "value":1},
+    {"signal":"b", "hand":"right", "action":"little_bend", "value":1},
+    {"signal":"l3", "hand":"left", "action":"thumb_bend", "value":1},
+    {"signal":"left_stick_up", "hand":"left", "action":"thumb_bend", "value":1},
+    {"signal":"left_stick_down", "hand":"left", "action":"thumb_bend", "value":1},
+    {"signal":"left_stick_left", "hand":"left", "action":"thumb_bend", "value":1},
+    {"signal":"left_stick_right", "hand":"left", "action":"thumb_bend", "value":1},
+    {"signal":"l1", "hand":"left", "action":"index_bend", "value":1},
+    {"signal":"l2", "hand":"left", "action":"middle_bend", "value":1},
+    {"signal":"dpad_up", "hand":"left", "action":"ring_bend", "value":1},
+    {"signal":"dpad_left", "hand":"left", "action":"little_bend", "value":1}
+  ]
+}

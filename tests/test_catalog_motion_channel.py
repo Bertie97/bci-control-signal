@@ -85,11 +85,12 @@ def test_keyboard_multiport_rejected_before_connection():
     validate_settings(settings | dict(keyboard_relay=False))
 
 
-def test_two_paired_outputs_receive_same_tick(tmp_path):
+@pytest.mark.parametrize('hands', [('right','right'), ('left','right'), ('right','left')])
+def test_two_paired_outputs_receive_same_tick(tmp_path, hands):
     from bci_control_signal.sm_bridge.paired_arm import OutputGroup, peer_options
     identity = build_local_mtls_config(directory=tmp_path)
-    servers = [PairedInlet('127.0.0.1', 0, local_pairing_dir=tmp_path, fence_revision=r*64)
-               for r in ('a', 'b')]
+    servers = [PairedInlet('127.0.0.1', 0, local_pairing_dir=tmp_path, fence_revision=r*64, hand=hand)
+               for r,hand in zip(('a', 'b'),hands,strict=True)]
     group = None
     try:
         options = SimpleNamespace(arm_host='127.0.0.1', arm_ca=identity.ca_path,
@@ -99,8 +100,14 @@ def test_two_paired_outputs_receive_same_tick(tmp_path):
         group = OutputGroup(peer_options(options), ArmChannel)
         group.send('control:forward', manual_rates=[1., .1, 10.], source_id='multi-test')
         payloads = [json.loads(s.pull_sample()[0][0]) for s in servers]
-        assert payloads[0] == payloads[1]
-        assert payloads[0]['signal'] == 'forward'
+        assert [p['hand'] for p in payloads] == list(hands)
+        if hands == ('right','right'):
+            assert payloads[0] == payloads[1] and payloads[0]['signal'] == 'forward'
+        else:
+            assert [p['signal'] for p in payloads] == ['forward' if h == 'right' else 'idle' for h in hands]
+            group.send('control:forward', manual_rates=[1., .1, 10.], hand='left')
+            assert [json.loads(s.pull_sample()[0][0])['signal'] for s in servers] == [
+                'forward' if h == 'left' else 'idle' for h in hands]
     finally:
         try:
             if group: group.close()

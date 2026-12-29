@@ -48,6 +48,7 @@ PRESETS: tuple[PresetSpec, ...] = (
         filename="glove_9class.json",
         aliases=("glove", "glove_nine", "pneumatic_glove"),
     ),
+    PresetSpec("gamepad_glove", "气动手套（双手手柄）", "Gamepad: left and right gloves", "gamepad_glove.json"),
 )
 
 _PRESET_INDEX: dict[str, PresetSpec] = {}

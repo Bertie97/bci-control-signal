@@ -119,6 +119,12 @@ class MappingDialog(QDialog):
         else:
             form = QFormLayout()
             body.addLayout(form)
+            self.hand = RoundedComboBox()
+            self.hand.addItem(self.tr2('右手', 'Right'), 'right')
+            self.hand.addItem(self.tr2('左手', 'Left'), 'left')
+            self.hand.setCurrentIndex(self.hand.findData(item.hand))
+            if parent.config.task.startswith('arm') or parent.config.task == 'pneumatic_glove':
+                form.addRow(self.tr2('手别', 'Hand'), self.hand)
             self.action = RoundedComboBox()
             self.action.addItem(self.tr2('不输出', 'Unassigned'), '')
             for label, (action, _) in catalog.items():
@@ -223,6 +229,7 @@ class MappingDialog(QDialog):
             if self.action.currentData() is None:
                 return
             obj.action = self.action.currentData()
+            obj.hand = self.hand.currentData()
             if self.value_mode.currentIndex() and not self.input_action.currentText():
                 return
             obj.value_input = self.input_action.currentText() if self.value_mode.currentIndex() else ''

@@ -35,7 +35,7 @@ def payload_to_message(payload):
 
     common = {key: fields.pop(key) for key in (
         "task", "phase", "source_id", "sequence", "active", "action", "speed_percent",
-        "fence_revision", "manual_rates") if key in fields}
+        "fence_revision", "manual_rates", "hand") if key in fields}
     if branch in ("gripper", "motion", "drone_command"):
         fields["signal"] = signal
     if "fence_scene" in fields:

@@ -16,7 +16,7 @@ from bci_control_signal.sm_bridge.sources import load_output_protocol
 
 def test_builtin_presets_schema_and_mapping_contracts():
     specs = list_presets()
-    assert [spec.key for spec in specs] == ["arm_6class", "drone_4class", "glove_9class"]
+    assert [spec.key for spec in specs] == ["arm_6class", "drone_4class", "glove_9class", "gamepad_glove"]
     for spec in specs:
         assert spec.path.is_file()
         cfg = load_preset(spec.key)
