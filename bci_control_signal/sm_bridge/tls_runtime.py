@@ -541,6 +541,8 @@ async def bridge(args, password, *, stop=None, report=None, sent=None, config=No
         if model is not None and model[0]==sid and n<=seq: raise ValueError('non-increasing sequence')
         if sid in retired: raise ValueError('retired classification session')
         if model!=identity:
+            if gamepad and regression and ('droll' in values or ('dphi' in values and 'dpsi' not in values)):
+                raise ValueError('手柄姿态字段版本不匹配：新版 dphi 为滚转，须同时声明 dpsi 偏航')
             if sources is None and (cfg.policy_config.get('profile') == 'input' or
                     ((gamepad or drone_profile or cfg.policy_config.get('profile') == 'gamepad_classification') and
                      (not cfg.mappings or {m.signal for m in cfg.mappings} == FIVE_INPUTS))):
@@ -636,6 +638,11 @@ async def bridge(args, password, *, stop=None, report=None, sent=None, config=No
                     options.arm_port = int(options.arm_port)
                 channel = await asyncio.to_thread(ArmChannel, options)
             fields = channel.fields
+            if gamepad:
+                desc = channel.descriptions.get('gamepad_xyz', {})
+                if (desc.get('angular_fields') != ['dtheta','dphi','dpsi'] or
+                        desc.get('vector_size') != 3 or desc.get('compound_roll') is not True):
+                    raise PairingError(f"手柄协议不匹配：需要三轴平移和 [dtheta,dphi,dpsi] 复合姿态，接收端声明 {desc!r}；请更新接收端并核对端口")
             if drone_regression and (not {'IDLE','yaw_left','yaw_right','drone_xyz'} <= set(fields)
                     or channel.descriptions.get('drone_xyz', {}).get('vector_size') != 3):
                 raise PairingError('下游未声明无人机三维平移和偏航；请更新无人机接收端')
@@ -735,14 +742,9 @@ async def bridge(args, password, *, stop=None, report=None, sent=None, config=No
                 rates = None
             if gamepad and translation_ready:
                 xyz = tuple(axes_values[k] for k in ('dx','dy','dz'))
-                angular = tuple(axes_values[k] or 0. for k in ('dtheta','dphi'))
-                roll = axes_values['droll'] or 0.
-                if not math.isfinite(roll) or abs(roll) > 1:
-                    raise ValueError('无效的手柄腕转速度')
+                angular = tuple(axes_values[k] or 0. for k in ('dtheta','dphi','dpsi'))
                 if not all(math.isfinite(v) and abs(v)<=1.00001 for v in angular):
                     raise ValueError('无效的手柄角速度')
-                if any(angular) and channel.descriptions.get('gamepad_xyz', {}).get('angular_fields') != ['dtheta','dphi']:
-                    raise PairingError('接收端未声明俯仰和偏航复合控制，请更新并重启接收端')
                 if not all(math.isfinite(v) and abs(v)<=1.00001 for v in xyz):
                     raise ValueError('无效的手柄平移向量')
                 if channel.descriptions.get('gamepad_xyz', {}).get('vector_size') != 3:
@@ -750,31 +752,17 @@ async def bridge(args, password, *, stop=None, report=None, sent=None, config=No
                 if vector_session != model or stale or rates_request is None or pad_present == 0:
                     vector_armed = False
                 vector_session = model
-                if not stale and pad_present != 0 and rates_request is not None and not any(xyz + angular + (roll,)):
+                if not stale and pad_present != 0 and rates_request is not None and not any(xyz + angular):
                     vector_armed = True
-                paired_angles = channel.descriptions.get('gamepad_xyz', {}).get('angular_fields') == ['dtheta','dphi']
-                compound_roll = paired_angles and channel.descriptions['gamepad_xyz'].get('compound_roll') is True
                 ready = vector_armed and not first_output and not action_fault and not stale and rates_request and key == 'IDLE'
-                # J7 jog is exclusive on the receiver. Prefer deliberate translation or a larger pitch/yaw.
-                if ready and pad_present == 1 and rates_request[1] and not any(xyz) and abs(roll) > max(map(abs, angular)) and (not compound_roll or not any(angular)):
-                    joint = 'control:j7_ccw' if roll > 0 else 'control:j7_cw'
-                    key = field_names.get(joint, joint)
-                    if key not in fields:
-                        raise PairingError('接收端未声明腕部旋转：' + joint)
-                    rates = control_rates(key, channel.descriptions.get(key, {}), (rates_request, 'droll'), axes_values)
-                    command = action = key
-                    value = abs(roll)
-                elif (ready and
-                        ((pad_present == 1 and paired_angles and any(rates_request[:2])) or
+                if (ready and
+                        ((pad_present == 1 and any(rates_request[:2])) or
                          (rates_request[0] and any(xyz)) or (rates_request[1] and any(angular)))):
                     norm = max(1., math.hypot(*xyz))
                     command = key = 'gamepad_xyz'
                     rates = rates_request
                     kwargs['xyz'] = tuple(v/norm for v in xyz)
-                    if paired_angles:
-                        if compound_roll and roll:
-                            angular = (*angular, roll)
-                        kwargs['angular'] = tuple(v/max(1., math.hypot(*angular)) for v in angular)
+                    kwargs['angular'] = tuple(v/max(1., math.hypot(*angular)) for v in angular)
                     action, value = key, 1.
             elif not drone_regression:
                 vector_armed = False
@@ -857,7 +845,7 @@ async def bridge(args, password, *, stop=None, report=None, sent=None, config=No
                 if gamepad and all(k in scalar_values for k in ('dx','dy','dz')):
                     published.update(zip(('dx','dy','dz'), kwargs.get('xyz',(0.,0.,0.)), strict=True))
                     angles = kwargs.get('angular', ())
-                    published.update(zip(('dtheta','dphi','droll'), (*angles, *([0.] * (3-len(angles)))), strict=True))
+                    published.update(zip(('dtheta','dphi','dpsi'), angles or (0.,0.,0.), strict=True))
                 sent(published)
             await asyncio.sleep(1/min(max(cfg.output_rate_hz,10),100))
         if upstream.done():

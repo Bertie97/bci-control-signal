@@ -796,10 +796,6 @@ class BridgeGUI(Window):
             plot.setMaximumWidth(16777215)
             col.addWidget(plot)
             self.plots.append(plot)
-            if i and self.tls_mode:
-                self.scalar_readout = QLabel()
-                self.scalar_readout.setWordWrap(True)
-                col.addWidget(self.scalar_readout)
             col.addLayout(buttons)
         self.settings_dialog = QDialog(self)
         self.bindings.append((self.settings_dialog.setWindowTitle, ('桥接配置', 'Bridge settings')))
@@ -1263,7 +1259,7 @@ class BridgeGUI(Window):
         if self.tls_mode:
             for setter, labels in self.bindings:
                 if labels[0].startswith('EMG / LSL'): setter(('分类概率 / 权重 → 状态机 → 五路机械臂','Classification → State machine → Five-key arm')[self.en])
-                elif labels[0]=='输出 LSL 实际活动': setter(('五路指令 · 已发送','Five-key commands sent')[self.en])
+                elif labels[0]=='输出 LSL 实际活动': setter(('输出 · 已发送（实线） / 回归处理值（虚线）','Output: sent (solid) / filtered (dashed)')[self.en])
         elif self.config.task == "pneumatic_glove":
             for setter, labels in self.bindings:
                 if labels[0].startswith("EMG / LSL"):
@@ -1690,7 +1686,7 @@ class BridgeGUI(Window):
 
     def preview_action(self, action, row=None):
         if action in ('gripper_align:down','gripper_align:horizontal'):
-            return '夹爪锚点固定 · ' + ('末端朝下' if action.endswith(':down') else '保持 yaw 调平')
+            return '法兰中心固定 · ' + ('末端朝下' if action.endswith(':down') else '保持 yaw 调平')
         definition = self.descriptions.get(action, {})
         text = definition.get('preview') or action
         parameter = definition.get('parameter')
@@ -1918,9 +1914,10 @@ class BridgeGUI(Window):
             axes = set(self.config.policy_config.get('regression_fields', ()))
             if stream and stream.is_value:
                 axes.update(k for k,v in zip(stream.action_names, stream.is_value) if v and k not in self.config.policy_config.get('classification_fields', ()))
-            text = '   '.join(f'{m.signal}: {sample[1][m.signal]:+.3f}' for m in self.config.mappings
-                              if (m.input_value or m.signal) in axes and m.signal in sample[1]) if monotonic()-sample[0] <= self.config.stale_after_s else ''
-            self.scalar_readout.setText((('回归处理值：', 'Filtered values: ')[self.en] + text) if text else '')
+            filtered_colors = {('filtered', m.signal): m.color or '#167d8d' for m in self.config.mappings
+                               if (m.input_value or m.signal) in axes}
+            filtered = {key: sample[1][key[1]] for key in filtered_colors if key[1] in sample[1]
+                        } if monotonic()-sample[0] <= self.config.stale_after_s else {}
         if sources:
             for i,row in enumerate(self.config.outputs):
                 if row.value_input and self.descriptions.get(row.action, {}).get('parameter'):
@@ -1951,12 +1948,8 @@ class BridgeGUI(Window):
             )
         )
         signed = self.tls_mode and bool(axes)
-        vector_colors = dict(zip(('dx','dy','dz','dtheta','dphi','droll'),
+        vector_colors = dict(zip(('dx','dy','dz','dtheta','dpsi','dphi'),
                                  ('#167d8d','#c74748','#946b12','#4776b4','#9159aa','#368647'), strict=True))
-        if signed and self.config.policy_config.get('profile') == 'gamepad_regression':
-            output_text = '   '.join(f'{k}: {self.last_sent[k]:+.3f}' for k in vector_colors if k in self.last_sent)
-            if output_text:
-                self.scalar_readout.setText(self.scalar_readout.text() + '\n' + ('已发送：','Sent: ')[self.en] + output_text)
         self.draw_grids(signed)
         for side,(plot, hist, values, rows) in enumerate(zip(
             self.plots,
@@ -1965,14 +1958,27 @@ class BridgeGUI(Window):
             [self.config.mappings, self.config.outputs],
             strict=True,
         )):
-            hist.append(values)
+            hist.append(values | filtered if signed and side == 1 else values)
             colors = {row.signal:row.color or '#167d8d' for row in rows}
             if signed and side == 1:
                 colors.update({k:c for k,c in vector_colors.items() if k in self.last_sent or any(k in frame for frame in hist)})
+                colors.update(filtered_colors)
             baseline, scale = (41,33) if signed else (74,66)
             for key,color in colors.items():
                 pts = []
                 step = (plot.width() - 36) / (hist.maxlen - 1)
+                if isinstance(key, tuple):
+                    # Missing or stale samples are gaps, not measured zeroes.
+                    for j, frame in enumerate(hist, hist.maxlen-len(hist)):
+                        if key in frame:
+                            pts.extend((28 + j*step, baseline - max(-1, min(1, frame[key])) * scale))
+                        else:
+                            if len(pts) > 2:
+                                plot.create_line(*pts, fill=color, width=1, dash=True)
+                            pts.clear()
+                    if len(pts) > 2:
+                        plot.create_line(*pts, fill=color, width=1, dash=True)
+                    continue
                 if len(hist) < hist.maxlen:
                     pts.extend((28, baseline, 28 + (hist.maxlen-len(hist)-1)*step, baseline))
                 for j, v in enumerate(hist, hist.maxlen-len(hist)):

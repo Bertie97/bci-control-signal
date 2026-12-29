@@ -157,7 +157,7 @@ def test_authorized_tls_to_realman_lease(tmp_path, monkeypatch, gamepad, remap):
 
     async def run():
         nonlocal finished
-        finished = asyncio.Event(); seen = []
+        finished = asyncio.Event(); seen = []; vectors_received = []
         async def hub(reader, writer):
             try:
                 async def send(n, labels, values):
@@ -172,7 +172,7 @@ def test_authorized_tls_to_realman_lease(tmp_path, monkeypatch, gamepad, remap):
                                 ([0.,0.,0.,.5,-.25] if 6 <= n < 10 else
                                  [.5,-.375,-.2,-.5,.25] if 10 <= n < 16 else [0.]*5)
                                 + [.5 if 10 <= n < 26 else -.5 if 26 <= n < 36 else 0., float(n < 36)],
-                                {'classes':['dx','dy','dz','dtheta','dphi','droll','pad_present'],'source_id':'manual-gamepad'},
+                                {'classes':['dx','dy','dz','dtheta','dpsi','dphi','pad_present'],'source_id':'manual-gamepad'},
                                 is_value=[True]*7,session=b'x'*16,sequence=n,
                                 timestamp_us=time.time_ns()//1000,destination=13))
                     if 4 <= n < (36 if gamepad == 'xyz' else 18):
@@ -214,15 +214,14 @@ def test_authorized_tls_to_realman_lease(tmp_path, monkeypatch, gamepad, remap):
                     seen.append(lease.current(now))
                     if seen[-1] and lease.manual_rates == (80., .4, 16000.):
                         assert not gamepad or gamepad != 'xyz'
-                    elif seen[-1] in (('j7_ccw',), ('j7_cw',)):
-                        assert lease.manual_rates[1:] == (.09,450)
+                    elif seen[-1] == ('gamepad_xyz',):
+                        vectors_received.append((lease.gamepad_xyz, lease.gamepad_angular))
+                        assert lease.manual_rates[1:] == (.18,900)
+                        if lease.gamepad_angular == (.5,0.,-.25):
+                            assert lease.manual_rates[0] == 0
                     elif seen[-1]:
                         assert lease.manual_rates[1:] == (.18,900)
-                        if gamepad == 'xyz' and not any(lease.gamepad_xyz):
-                            assert lease.manual_rates[0] == 0
-                            assert lease.gamepad_angular in ((0.,0.), (.5,-.25))
-                        else:
-                            assert 4 <= lease.manual_rates[0] < 18
+                        assert 4 <= lease.manual_rates[0] < 18
                 await asyncio.sleep(.005)
             stop.set()
             try: await task
@@ -231,15 +230,17 @@ def test_authorized_tls_to_realman_lease(tmp_path, monkeypatch, gamepad, remap):
             if gamepad != 'xyz':
                 assert seen[0] == ()
             if gamepad == 'xyz':
-                assert ('j7_ccw',) in seen and ('j7_cw',) in seen
+                assert ('j7_ccw',) not in seen and ('j7_cw',) not in seen
                 assert ('gamepad_xyz',) in seen
                 expected = (-.375,0.,0.) if remap else (.5,-.375,-.2)
-                assert lease.gamepad_xyz == pytest.approx(expected)
-                assert lease.gamepad_angular == (-.5,.25,.5)
-                axes = ('dx','dy','dz','dtheta','dphi')
+                assert any(xyz == pytest.approx(expected) and angles == (-.5,.5,.25)
+                           for xyz, angles in vectors_received)
+                for sign in (1,-1):
+                    assert ((0.,0.,0.), (0.,sign*.5,0.)) in vectors_received
+                axes = ('dx','dy','dz','dtheta','dpsi','dphi')
                 vectors = [tuple(row[k] for k in axes) for row in displayed if 'dx' in row]
-                assert any(v == pytest.approx((*expected,-.5,.25)) for v in vectors)
-                assert vectors[-1] == (0.,)*5
+                assert any(v == pytest.approx((*expected,-.5,.25,.5)) for v in vectors)
+                assert vectors[-1] == (0.,)*6
             elif gamepad == 'classification':
                 assert ('forward',) in seen and ('yaw_left',) in seen
             else:

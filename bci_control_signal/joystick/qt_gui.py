@@ -498,6 +498,7 @@ class JoystickWindow(Window):
             self.arm_layout = RoundedComboBox()
             self.arm_layout.addItem('Y/A上下模式', 'ya')
             self.arm_layout.addItem('方向上下模式', 'dpad')
+            self.arm_layout.addItem('摇杆上下控制', 'stick_z')
             self.arm_layout.setEnabled(self._task_name == 'arm_reach')
             self.arm_layout.currentIndexChanged.connect(
                 lambda: self.radar.set_control_mode(self.arm_layout.currentData()))
@@ -505,7 +506,7 @@ class JoystickWindow(Window):
             task_form.addRow('控制模式', self.arm_layout)
 
         from ..manual_rates import ManualRates
-        self.speeds = ManualRates()
+        self.speeds = ManualRates(linked_drag=self.gamepad)
         self.speeds.changed.connect(lambda: self._send_session('update'))
         task_form.addRow(self.speeds)
 
@@ -723,6 +724,9 @@ class JoystickWindow(Window):
         if self.gamepad and self._home_stop:
             return
         try:
+            if (self.gamepad and self._task_name == 'arm_reach' and self.arm_layout.currentData() == 'stick_z'
+                    and (mode != 'smbridge' or not self.source_tls.output_mode.currentData())):
+                raise ValueError('摇杆上下控制需要 SMbridge 手柄回归输出，以同时传输平移和体感姿态')
             if mode == 'smbridge':
                 labels = GAMEPAD_FIELDS if self.gamepad else tuple(JOYSTICK_FIELDS.values())
                 if self.source_tls.output_mode.currentData():
@@ -922,7 +926,7 @@ class JoystickWindow(Window):
         if self._align_cmd == 'keepalive' and message.startswith('确认调姿：'):
             if self._align_box is None:
                 box = self._align_box = QMessageBox(QMessageBox.Icon.Question,'调姿偏差',
-                    message+'\n接受夹爪锚点的这段位移？',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,self)
+                    message+'\n接受法兰中心的这段位移？',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,self)
                 box.setDefaultButton(QMessageBox.StandardButton.No)
                 box.setEscapeButton(QMessageBox.StandardButton.No)
                 box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
@@ -1031,7 +1035,7 @@ class JoystickWindow(Window):
                 if self._manual_source.regression:
                     if isinstance(self._regression, regression.GamepadRegression):
                         fields = self._regression.sample(fields, pose, self._mapper.deadzone,
-                                                         command)
+                                                         command, stick_z=mode == 'stick_z')
                     else:
                         fields = self._regression.sample(fields, pose, self._mapper.deadzone)
                     fields['pad_present'] = float(pad is not None or self._virtual_sample is not None)

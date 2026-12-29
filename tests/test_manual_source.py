@@ -378,7 +378,7 @@ def test_classification_feedback_burst(manual_certs, monkeypatch):
 
 @pytest.mark.parametrize('name,labels,values', [
     ('manual-joystick', ('dx','dy','click'), (-.5,.75,1.)),
-    ('manual-gamepad', ('dx','dy','dz','dtheta','dphi'), (.3,-.4,-.2,-.5,.25)),
+    ('manual-gamepad', ('dx','dy','dz','dtheta','dpsi'), (.3,-.4,-.2,-.5,.25)),
 ])
 def test_bridge_reads_signed_regression_then_stale_zero(manual_certs, name, labels, values):
     from bci_control_signal.spatial_input import digital_velocity

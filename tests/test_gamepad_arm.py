@@ -33,8 +33,8 @@ def test_single_motion(key, motion):
 
 
 def test_pitch_and_conflicts():
-    assert arm_intent({'right_stick_up':1})[0] == ('flange_pitch_down','descend_40')
-    assert arm_intent({'right_stick_down':1})[0] == ('flange_pitch_up','ascend_40')
+    assert arm_intent({'right_stick_up':1})[0] == ('flange_pitch_down',)
+    assert arm_intent({'right_stick_down':1})[0] == ('flange_pitch_up',)
     assert arm_intent({'dpad_up':1, 'm1':1}) == ((), None)
     assert arm_intent({'x':1, 'left_stick_up':1, 'l1':1, 'r1':1}) == ((), None)
 
@@ -70,7 +70,7 @@ def test_authenticated_loopback(tmp_path):
                 packet = json.loads(raw[0])
                 packets.append((packet['signal'],packet['phase']))
                 if packet['signal'] == 'flange_pitch_down':
-                    assert set(lease.actions) == {'flange_pitch_down','descend_40'}
+                    assert set(lease.actions) == {'flange_pitch_down'}
                 if packets[-1] == ('control_session','stop'):
                     break
             sent.result()

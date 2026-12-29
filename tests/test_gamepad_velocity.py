@@ -104,7 +104,7 @@ def test_independent_motion_switches(monkeypatch):
         for _ in range(20):
             clock[0] += .1
             window._tick()
-            assert all(outputs[k] == 0 for k in ('dx', 'dy', 'dz', 'dtheta', 'dphi', 'droll'))
+            assert all(outputs[k] == 0 for k in ('dx', 'dy', 'dz', 'dtheta', 'dpsi', 'dphi'))
         axes.update({1: 8192, 4: 0})
         for _ in range(17):
             clock[0] += .1
@@ -124,7 +124,7 @@ def test_independent_motion_switches(monkeypatch):
                 clock[0] += .1
                 window._tick()
             assert (outputs['dz'] > 0) == speed
-            assert (outputs['dphi'] > 0) == attitude
+            assert (outputs['dpsi'] > 0) == attitude
             assert window.velocity_plot.xyz[2] == outputs['dz']
             if speed:
                 assert not window.velocity_plot.grab().isNull()

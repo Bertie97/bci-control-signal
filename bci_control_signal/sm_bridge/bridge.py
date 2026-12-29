@@ -91,7 +91,7 @@ def regression_outputs(config):
     existing = {r.component: r for r in config.outputs if r.component}
     result = []
     for axis in AXES[:3] if drone else AXES:
-        target = 'drone_xyz' if drone else 'control:j7_ccw / control:j7_cw' if axis == 'droll' else 'gamepad_xyz'
+        target = 'drone_xyz' if drone else 'gamepad_xyz'
         result.append(existing.get(axis) or OutputSignal(axis, target, 1., value_input=axis, component=axis))
     return result
 

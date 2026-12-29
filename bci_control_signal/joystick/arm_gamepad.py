@@ -7,6 +7,9 @@ LAYOUTS = {
     'dpad': {'dpad_up': 'y', 'dpad_down': 'a', 'r1': 'y', 'l1': 'a',
              'l2': 'x', 'r2': 'b',
              'y': 'r2', 'a': 'l2', 'b': None, 'x': None},
+    'stick_z': {'right_stick_up': 'y', 'right_stick_down': 'a',
+                'y': 'r2', 'a': 'l2', 'l2': 'x', 'r2': 'b', 'x': None, 'b': None,
+                'l1': None, 'r1': None, 'dpad_up': None, 'dpad_down': None},
 }
 
 
@@ -15,7 +18,7 @@ def layout_fields(raw, mode):
     fields = {}
     for key, value in raw.items():
         target = mapping.get(key, key)
-        if mode == 'dpad' and key in ('l2', 'r2'):
+        if mode in ('dpad', 'stick_z') and key in ('l2', 'r2'):
             if value <= .05:
                 continue
             value = 1.
@@ -38,8 +41,6 @@ def arm_intent(fields):
     if fields.get('y') or fields.get('a'):
         if bool(fields.get('y')) != bool(fields.get('a')):
             motion.append('ascend' if fields.get('y') else 'descend')
-    elif 'flange_pitch_up' in motion or 'flange_pitch_down' in motion:
-        motion.append('ascend_40' if 'flange_pitch_up' in motion else 'descend_40')
     if fields.get('x') or fields.get('b'):
         joint = 'j7_ccw' if fields.get('x') else 'j7_cw'
         motion = [] if motion or (fields.get('x') and fields.get('b')) else [joint]

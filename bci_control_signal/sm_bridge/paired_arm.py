@@ -297,6 +297,9 @@ class ArmChannel:
         if getattr(self, 'fence_revision', None):
             sample.stream.extra['fence_revision'] = self.fence_revision
         if xyz is not None:
+            if angular is None or self.descriptions.get('gamepad_xyz', {}).get('angular_fields') != ['dtheta','dphi','dpsi']:
+                raise PairingError('gamepad_xyz requires pitch/roll/yaw receiver and angular triple')
+            sample.stream.extra['angular_order'] = 'dtheta,dphi,dpsi'
             if command != 'gamepad_xyz' or len(xyz) != 3 or not all(map(math.isfinite, xyz)) or math.hypot(*xyz) > 1.00001:
                 raise ValueError('invalid gamepad translation')
             sample.continuous_values.extend(xyz)
@@ -306,7 +309,7 @@ class ArmChannel:
                 raise ValueError('invalid drone translation')
             sample.continuous_values.extend(drone_xyz)
         if angular is not None:
-            if (xyz is None or len(angular) not in (2,3) or not all(map(math.isfinite, angular))
+            if (xyz is None or len(angular) != 3 or not all(map(math.isfinite, angular))
                     or math.hypot(*angular) > 1.00001):
                 raise ValueError('invalid gamepad angular rates')
             sample.continuous_values.extend(angular)

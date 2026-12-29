@@ -13,7 +13,7 @@ def test_gamepad_preset_separates_buttons_even_when_all_flags_are_raw(tmp_path):
     p = BridgeConfig.load(path).policy_config
     buttons, axes = split_fields({'dx': -.8, 'dz': .2, 'r1': 1}, (True,)*3, p)
     assert buttons == {'r1': 1} and axes == {'dx': -.8, 'dz': .2}
-    assert set(p['regression_fields']) == {'dx','dy','dz','dtheta','dphi','droll'}
+    assert set(p['regression_fields']) == {'dx','dy','dz','dtheta','dpsi','dphi'}
     assert not set(axes).intersection(p['state_inputs'])
 
 

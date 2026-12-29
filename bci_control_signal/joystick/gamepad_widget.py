@@ -83,13 +83,16 @@ class GamepadWidget(QWidget):
             'l2': '腕左', 'r2': '腕右', 'y': '夹合', 'a': '夹开',
         })
         label_font = p.font(); label_font.setPixelSize(9); label_font.setBold(False); p.setFont(label_font)
+        if self.control_mode == 'stick_z':
+            labels = {key: labels[key] for key in ('l2', 'r2', 'y', 'a')}
         p.setPen(QColor('#285563'))
         for name, text in labels.items():
             rect = self.button_rect(name)
             top = rect.top() - 15 if name in ('l2', 'r2') else rect.bottom() + 3
             p.drawText(QRectF(rect.x() - 18, top, rect.width() + 36, 13),
                        Qt.AlignmentFlag.AlignCenter, text)
-        for center, text in zip(self.sticks, ('移动 · L3 朝下', '姿态 · R3 调平')):
+        right_label = '升降/偏航 · R3 调平' if self.control_mode == 'stick_z' else '姿态 · R3 调平'
+        for center, text in zip(self.sticks, ('移动 · L3 朝下', right_label)):
             p.drawText(QRectF(center.x() - 44, center.y() + 31, 88, 13),
                        Qt.AlignmentFlag.AlignCenter, text)
 
