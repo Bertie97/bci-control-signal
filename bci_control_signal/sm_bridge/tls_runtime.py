@@ -46,7 +46,7 @@ def decode_gamepadlite_scores(edges: int, held: int) -> dict[str, float]:
 from .bridge import ActionMapping, BridgeConfig, GraphStateMachine, ProbabilityGraph, ProbabilitySmoother, build_policy, direct_state, match_command, passthrough, state_scores, sync_outputs
 from .evidence import FIVE_INPUTS
 from .classification import decode_distribution
-from .paired_arm import ArmChannel, PairingError
+from .paired_arm import ArmChannel, OutputGroup, PairingError, peer_options
 from .regression import ScalarFilter, split_fields
 from .peripheral_v1_pb2 import DEC_CONTROL_CLASSIFICATION, DEC_CONTROL_REGRESSION, Envelope
 
@@ -628,7 +628,13 @@ async def bridge(args, password, *, stop=None, report=None, sent=None, config=No
             await asyncio.sleep(.01)
         try:
             stage = '下游连接及动作发现'
-            channel=await asyncio.to_thread(ArmChannel,argparse.Namespace(**(vars(args) | {'discover_fields': True, 'require_motion_contract': True})))
+            options = argparse.Namespace(**(vars(args) | {'discover_fields': True, 'require_motion_contract': True}))
+            if '/' in str(getattr(options, 'arm_port', '')):
+                channel = await asyncio.to_thread(lambda: OutputGroup(peer_options(options), ArmChannel))
+            else:
+                if hasattr(options, 'arm_port'):
+                    options.arm_port = int(options.arm_port)
+                channel = await asyncio.to_thread(ArmChannel, options)
             fields = channel.fields
             if drone_regression and (not {'IDLE','yaw_left','yaw_right','drone_xyz'} <= set(fields)
                     or channel.descriptions.get('drone_xyz', {}).get('vector_size') != 3):
@@ -882,9 +888,12 @@ async def relay_keyboard(args, password, stop, status):
     from ..mtls import DEFAULT_SERVER_NAME, build_client_context
     from ..keyboard.data_message_pb2 import data_message
 
-    ctx = build_client_context(args.arm_ca, args.arm_cert, args.arm_key, args.arm_password)
+    from .tls_settings import downstream_ports
+    downstream_ports(args.arm_port, keyboard_relay=True)
+    peer, = peer_options(args)
+    ctx = build_client_context(peer.arm_ca, peer.arm_cert, peer.arm_key, args.arm_password)
     ctx.set_alpn_protocols(['arm-telemetry/1', 'drone-telemetry/1'])
-    downstream_reader, downstream = await _connect_tls(args.arm_host, args.arm_port, ctx, DEFAULT_SERVER_NAME, 3, '连接下游机械臂')
+    downstream_reader, downstream = await _connect_tls(peer.arm_host, peer.arm_port, ctx, DEFAULT_SERVER_NAME, 3, '连接下游机械臂')
     upstream = None
     reverse = None
     try:
@@ -949,7 +958,8 @@ def main(argv=None):
     from .tls_settings import PATH_KEYS, options_for, snapshot
     parser=argparse.ArgumentParser(description=__doc__)
     for key in ('host','server-name','arm-host'): parser.add_argument('--'+key)
-    for key in ('port','arm-port'): parser.add_argument('--'+key,type=int)
+    parser.add_argument('--port', type=int)
+    parser.add_argument('--arm-port', help='18765 or 18765/18775')
     for key in PATH_KEYS: parser.add_argument('--'+key.replace('_','-'),type=Path)
     parser.add_argument('--mapping',type=Path)
     parser.add_argument('--keyboard-relay', action='store_true', default=None)

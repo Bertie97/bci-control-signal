@@ -43,6 +43,7 @@ class DownstreamMTLSFields:
         cert_path: Path | None = None,
         ca_path: Path | None = None,
         probe=None,
+        multi_port=False,
         resize_on_change: bool = True,
     ) -> None:
         self.dialog = dialog
@@ -106,9 +107,14 @@ class DownstreamMTLSFields:
         self.host = QLineEdit(host)
         adv_form.addRow(t("外设地址", "Peripheral host"), self.host)
 
-        self.port = QSpinBox()
-        self.port.setRange(1, 65535)
-        self.port.setValue(port)
+        self.multi_port = multi_port
+        if multi_port:
+            self.port = QLineEdit(str(port))
+            self.port.setPlaceholderText('18765/18775')
+        else:
+            self.port = QSpinBox()
+            self.port.setRange(1, 65535)
+            self.port.setValue(port)
         adv_form.addRow(t("外设端口", "Peripheral port"), self.port)
 
         generate = QPushButton(t("生成下游密钥和 CSR…", "Generate client key and CSR…"))
@@ -151,7 +157,10 @@ class DownstreamMTLSFields:
         form.addRow(self.advanced_box)
 
         self.host.editingFinished.connect(self.refresh_connection_status)
-        self.port.valueChanged.connect(lambda _: self.refresh_connection_status())
+        if multi_port:
+            self.port.editingFinished.connect(self.refresh_connection_status)
+        else:
+            self.port.valueChanged.connect(lambda _: self.refresh_connection_status())
         probe_btn.clicked.connect(self.refresh_connection_status)
 
         def toggle_advanced(checked: bool) -> None:
@@ -202,7 +211,7 @@ class DownstreamMTLSFields:
         self.retry.stop()
         t = lambda zh, eng: eng if self.en else zh
         h = self.host.text().strip() or "127.0.0.1"
-        p = self.port.value()
+        p = self.port.text().strip() if self.multi_port else self.port.value()
         if not all(self.paths.values()):
             self._set_indicator(False, h, p, t("缺少证书文件", "Missing certificate files"))
             return False
@@ -218,7 +227,7 @@ class DownstreamMTLSFields:
         if isinstance(err, ConnectionRefusedError):
             detail = t('TCP 连接被拒绝，尚未进行证书认证。请确认接收端已启动且监听此地址和端口。',
                        'TCP connection refused before certificate authentication. Check that the receiver is listening at this address and port.')
-            self._set_indicator(False, h, p, detail)
+            self._set_indicator(False, h, p, f'{detail}\n{err}')
             self.status_label.setText(t(f'下游不可达 ({h}:{p})', f'Downstream unreachable ({h}:{p})'))
             if self.retries_left:
                 self.retries_left -= 1
@@ -262,7 +271,7 @@ class DownstreamMTLSFields:
         read_certificate(self.paths["cert_path"])
         return PeripheralMTLSConfig(
             host=host,
-            port=self.port.value(),
+            port=self.port.text().strip() if self.multi_port else self.port.value(),
             ca_path=self.paths["ca_path"],
             cert_path=self.paths["cert_path"],
             key_path=self.paths["key_path"],

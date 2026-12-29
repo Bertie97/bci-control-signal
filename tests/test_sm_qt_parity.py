@@ -217,6 +217,32 @@ def test_tls_dialog_displays_auth_status_and_error_reason(tmp_path, monkeypatch)
     app.processEvents()
 
 
+def test_multiport_probe_retries_refused_endpoint(monkeypatch):
+    from PySide6.QtWidgets import QDialog, QFormLayout
+    from bci_control_signal.qt_ui import application
+    from bci_control_signal.sm_bridge import qt_tls
+
+    app = application()
+    dlg = QDialog()
+    calls = []
+    def probe(peer, timeout):
+        calls.append(peer.port)
+        return (False, ConnectionRefusedError('refused')) if calls == [18765, 18775] else (True, '')
+    monkeypatch.setattr(qt_tls, 'probe_pairing', probe)
+    fields = qt_tls.DownstreamMTLSFields(dlg, QFormLayout(dlg), False, host='test',
+        port='18765/18775', multi_port=True,
+        probe=lambda cfg, timeout: qt_tls.probe_outputs(cfg, timeout, keyboard_relay=False))
+    try:
+        assert fields.retry.isActive() and 'test:18775' in fields.error_label.text()
+        dlg.show()
+        fields.retry.timeout.emit()
+        assert calls == [18765, 18775] * 2
+        assert not fields.retry.isActive() and '证书认证成功' in fields.status_label.text()
+    finally:
+        dlg.close()
+        app.processEvents()
+
+
 def test_select_upstream_source_loads_dynamic_classes(monkeypatch):
     monkeypatch.setenv('QT_QPA_PLATFORM', 'offscreen')
     from types import SimpleNamespace

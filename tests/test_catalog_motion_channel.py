@@ -44,6 +44,70 @@ def test_setup_only_reads_fields_even_with_publish_options(monkeypatch, protocol
         ArmChannel(opts).sock.close()
 
 
+def test_group_waits_for_every_ack_and_reports_secondary_failure():
+    from bci_control_signal.sm_bridge.paired_arm import OutputGroup
+
+    def peer(port):
+        return SimpleNamespace(arm_port=port, arm_host='localhost', fields=('IDLE', 'action:test'),
+                               descriptions={}, duplex=True, close=lambda: None)
+
+    peers = [peer(1001), peer(1002)]
+    replies = [[], []]
+    for i, p in enumerate(peers):
+        p.send = lambda *args, i=i, **kwargs: replies[i]
+    group = OutputGroup(peers, lambda p: p)
+
+    def tick(request, first=None, second=None):
+        for i, status in enumerate((first, second)):
+            replies[i] = [json.dumps(dict(event='atomic_status', request_id=request, status=status))] if status else []
+        return [json.loads(raw) for raw in group.send('action:test', request_id=request)]
+
+    try:
+        assert tick('one', 'succeeded') == []
+        assert [r['status'] for r in tick('one', second='succeeded')] == ['succeeded']
+        assert tick('two', second='succeeded') == []
+        rejected, = tick('three', 'succeeded', 'rejected')
+        assert rejected['status'] == 'rejected' and 'localhost:1002' in rejected['message']
+    finally:
+        group.close()
+
+
+def test_keyboard_multiport_rejected_before_connection():
+    import asyncio
+    from bci_control_signal.sm_bridge.tls_runtime import relay_keyboard
+    from bci_control_signal.sm_bridge.tls_settings import validate_settings
+
+    settings = dict(arm_port='18765/18775', keyboard_relay=True)
+    with pytest.raises(ValueError, match='一个下游端口'):
+        validate_settings(settings)
+    with pytest.raises(ValueError, match='一个下游端口'):
+        asyncio.run(relay_keyboard(SimpleNamespace(**settings), '', None, None))
+    validate_settings(settings | dict(keyboard_relay=False))
+
+
+def test_two_paired_outputs_receive_same_tick(tmp_path):
+    from bci_control_signal.sm_bridge.paired_arm import OutputGroup, peer_options
+    identity = build_local_mtls_config(directory=tmp_path)
+    servers = [PairedInlet('127.0.0.1', 0, local_pairing_dir=tmp_path, fence_revision=r*64)
+               for r in ('a', 'b')]
+    group = None
+    try:
+        options = SimpleNamespace(arm_host='127.0.0.1', arm_ca=identity.ca_path,
+            arm_port='/'.join(str(s.listener.getsockname()[1]) for s in servers),
+            arm_cert=identity.cert_path, arm_key=identity.key_path, arm_password='',
+            discover_fields=True, require_motion_contract=True)
+        group = OutputGroup(peer_options(options), ArmChannel)
+        group.send('control:forward', manual_rates=[1., .1, 10.], source_id='multi-test')
+        payloads = [json.loads(s.pull_sample()[0][0]) for s in servers]
+        assert payloads[0] == payloads[1]
+        assert payloads[0]['signal'] == 'forward'
+    finally:
+        try:
+            if group: group.close()
+        finally:
+            for server in servers: server.close_stream()
+
+
 def test_arm_without_fence_is_browsable_but_cannot_publish(tmp_path):
     from bci_control_signal.sm_bridge.paired_arm import PairingError
     identity = build_local_mtls_config(directory=tmp_path)

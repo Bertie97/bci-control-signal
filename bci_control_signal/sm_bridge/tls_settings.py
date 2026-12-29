@@ -8,6 +8,18 @@ DEFAULTS = dict(host='', server_name='', port=15215, clock_port=DEFAULT_CLOCK_PO
 KEYS = (*DEFAULTS, *PATH_KEYS, 'keyboard_relay')
 
 
+def downstream_ports(value, *, keyboard_relay=False):
+    parts = str(value).split('/')
+    if not all(p.strip().isascii() and p.strip().isdigit() for p in parts):
+        raise ValueError('下游端口格式：18765 或 18765/18775')
+    ports = tuple(int(p) for p in parts)
+    if len(ports) > 16 or len(set(ports)) != len(ports) or not all(1 <= p <= 65535 for p in ports):
+        raise ValueError('下游端口必须在 1–65535 之间，不可重复，最多 16 个')
+    if keyboard_relay and len(ports) != 1:
+        raise ValueError('完整键盘指令转发仅支持一个下游端口')
+    return ports
+
+
 def validate_settings(settings):
     if not isinstance(settings, dict) or set(settings).difference(KEYS):
         raise ValueError('TLS 配置包含未知字段')
@@ -18,7 +30,9 @@ def validate_settings(settings):
         elif key == 'clock_port':
             if type(value) is not int or not 0 <= value <= 65535:
                 raise ValueError('clock_port: expected 0–65535')
-        elif key in ('port', 'arm_port'):
+        elif key == 'arm_port':
+            downstream_ports(value, keyboard_relay=settings.get('keyboard_relay', False))
+        elif key == 'port':
             if type(value) is not int or not 1 <= value <= 65535:
                 raise ValueError(f'{key}: expected port 1–65535')
         elif not isinstance(value, str) or (key in (*PATH_KEYS, 'arm_host') and not value.strip()):

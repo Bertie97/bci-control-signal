@@ -26,10 +26,21 @@ from ..mtls import (
     default_local_pairing_dir, ensure_local_pairing, probe_peripheral_mtls,
 )
 from ..qt_mtls import DownstreamMTLSFields
-from .paired_arm import probe_pairing
+from .paired_arm import endpoint_configs, probe_pairing
+from .tls_settings import DEFAULT_CLOCK_PORT, downstream_ports
 
 
-from .tls_settings import DEFAULT_CLOCK_PORT
+def probe_outputs(cfg, timeout, *, keyboard_relay):
+    try:
+        downstream_ports(cfg.port, keyboard_relay=keyboard_relay)
+        for peer in endpoint_configs(cfg):
+            ok, err = (probe_peripheral_mtls if keyboard_relay else probe_pairing)(peer, timeout)
+            if not ok:
+                detail = f'{peer.host}:{peer.port}: {err}'
+                return False, ConnectionRefusedError(detail) if isinstance(err, ConnectionRefusedError) else detail
+        return True, ''
+    except (ValueError, OSError) as exc:
+        return False, str(exc)
 
 
 def configure(parent, previous, en, *, include_upstream: bool = True, input_only=False):
@@ -359,12 +370,13 @@ def configure(parent, previous, en, *, include_upstream: bool = True, input_only
     mode.setCurrentIndex(int(bool(getattr(old, 'keyboard_relay', False))))
     if not input_only:
         form.addRow(t('下游协议', 'Downstream protocol'), mode)
+
     downstream = None if input_only else DownstreamMTLSFields(
         d,
         form,
         en,
         host=old.arm_host if old else '127.0.0.1',
-        probe=lambda cfg, timeout: (probe_peripheral_mtls if mode.currentData() else probe_pairing)(cfg, timeout),
+        probe=lambda cfg, timeout: probe_outputs(cfg, timeout, keyboard_relay=mode.currentData()), multi_port=True,
         port=old.arm_port if old else 18765,
         key_path=getattr(old, 'arm_key', None),
         cert_path=getattr(old, 'arm_cert', None),
@@ -372,6 +384,7 @@ def configure(parent, previous, en, *, include_upstream: bool = True, input_only
     )
 
     if downstream:
+        mode.currentIndexChanged.connect(lambda _: downstream.refresh_connection_status())
         def set_local_identity(port):
             if downstream.host.text().strip() not in ('localhost', '127.0.0.1'):
                 return
@@ -382,8 +395,14 @@ def configure(parent, previous, en, *, include_upstream: bool = True, input_only
             paths = ensure_local_pairing(dirs[2 if port == 18775 else int(port in (18766, 18767))])
             downstream.paths.update({k: paths[k] for k in downstream.paths})
             downstream.refresh_connection_status()
-        downstream.port.valueChanged.connect(set_local_identity)
-        set_local_identity(downstream.port.value())
+        def refresh_identity():
+            try:
+                ports = downstream_ports(downstream.port.text())
+            except ValueError:
+                return
+            set_local_identity(ports[0])
+        downstream.port.editingFinished.connect(refresh_identity)
+        refresh_identity()
 
     actions = QDialogButtonBox(
         QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
@@ -401,6 +420,8 @@ def configure(parent, previous, en, *, include_upstream: bool = True, input_only
                     dns.setText(disc_dns or selected_host)
             built_downstream.clear()
             built_downstream.append(downstream.validate_and_build() if downstream else None)
+            if downstream:
+                downstream_ports(built_downstream[0].port, keyboard_relay=mode.currentData())
         except (ImportError, ValueError, OSError, KeyError, TypeError) as exc:
             QMessageBox.warning(d, d.windowTitle(), str(exc))
             return

@@ -1,5 +1,9 @@
 """Authenticate the arm and present the locally held SM client identity."""
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
 import math
 import json
 import struct
@@ -65,6 +69,94 @@ def probe_pairing(config, timeout):
         return False, str(exc)
 
 
+def endpoint_configs(cfg):
+    from ..mtls import default_local_pairing_dir, ensure_local_pairing
+    from .tls_settings import downstream_ports
+    base = default_local_pairing_dir()
+    dirs = (base, base.with_name('smbridge-drone-mtls'), base.with_name('rm75-sim-mtls'))
+    local = cfg.host in ('localhost', '127.0.0.1') and any(
+        (Path(cfg.ca_path), Path(cfg.cert_path), Path(cfg.key_path)) ==
+        (d/'ca.crt', d/'client.crt', d/'client.key') for d in dirs)
+    for port in downstream_ports(cfg.port):
+        paths = ensure_local_pairing(dirs[2 if port == 18775 else int(port in (18766, 18767))]) if local else {}
+        yield replace(cfg, port=port, **{k: paths[k] for k in ('ca_path','cert_path','key_path') if paths})
+
+
+def peer_options(args):
+    cfg = PeripheralMTLSConfig(args.arm_host, args.arm_port, args.arm_ca, args.arm_cert, args.arm_key)
+    return [SimpleNamespace(**(vars(args) | dict(arm_port=c.port, arm_ca=c.ca_path,
+            arm_cert=c.cert_path, arm_key=c.key_path))) for c in endpoint_configs(cfg)]
+
+
+class OutputGroup:
+    """Independent authenticated sessions; one dispatch barrier per control tick."""
+    def __init__(self, peers, factory):
+        self.pool = ThreadPoolExecutor(max_workers=len(peers))
+        self.channels = []
+        self.endpoints = [f'{p.arm_host}:{p.arm_port}' for p in peers]
+        self.request_id = None
+        self.succeeded = set()
+        futures = [self.pool.submit(factory, p) for p in peers]
+        try:
+            for p, f in zip(peers, futures):
+                try:
+                    self.channels.append(f.result())
+                except Exception as exc:
+                    raise PairingError(f'{p.arm_host}:{p.arm_port}: {exc}') from exc
+            first = self.channels[0]
+            self.fields, self.descriptions = first.fields, first.descriptions
+            if any(c.descriptions != self.descriptions or c.fields != self.fields for c in self.channels):
+                raise PairingError('多个下游的输出目录不一致，未开始发布')
+            self.duplex = all(c.duplex for c in self.channels)
+            self.catalog_editor = None
+        except BaseException:
+            self.pool.shutdown(wait=True)
+            for f in futures:
+                if not f.exception():
+                    f.result().sock.close()
+            raise
+
+    def send(self, command, **kwargs):
+        stamp = time.time_ns() // 1000
+        futures = [self.pool.submit(c.send, command, timestamp_us=stamp, **kwargs) for c in self.channels]
+        wait(futures)
+        batches = [f.result() for f in futures]
+        request_id = kwargs.get('request_id')
+        if request_id != self.request_id:
+            self.request_id = request_id
+            self.succeeded.clear()
+        if not request_id:
+            return batches[0]
+
+        # Ordinary telemetry is primary-only; an atomic success needs every peer.
+        feedback = []
+        success = None
+        for i, batch in enumerate(batches):
+            for raw in batch or ():
+                item = json.loads(raw)
+                if item.get('event') != 'atomic_status' or item.get('request_id') != request_id:
+                    if i == 0:
+                        feedback.append(raw)
+                elif item['status'] == 'succeeded':
+                    self.succeeded.add(i)
+                    success = raw
+                else:
+                    self.succeeded.discard(i)
+                    item['message'] = f"{self.endpoints[i]}: {item.get('message') or item['status']}"
+                    feedback.append(json.dumps(item, ensure_ascii=False))
+        if success and len(self.succeeded) == len(self.channels):
+            feedback.append(success)
+        return feedback
+
+    def close(self):
+        try:
+            futures = [self.pool.submit(c.close) for c in self.channels]
+            for f in futures:
+                f.result()
+        finally:
+            self.pool.shutdown(wait=True)
+
+
 class SetupCatalog:
     """Use the paired arm port before publishing; never keep a control lease open."""
     def __init__(self, options):
@@ -78,7 +170,10 @@ class SetupCatalog:
         raw = json.dumps(dict(op=op, id=rid, **kwargs), ensure_ascii=False)
         if len(raw.encode()) > 12000:
             raise ValueError('动作修改超出控制帧容量')
-        channel = ArmChannel(self.args, catalog_only=(op == 'fields'))
+        peers = peer_options(self.args)
+        if len(peers) > 1 and op not in ('fields', 'get'):
+            raise ValueError('编辑动作目录时请单独选择一个下游端口')
+        channel = ArmChannel(peers[0], catalog_only=(op == 'fields'))
         try:
             if op == 'fields':
                 return {'fields': {k:channel.descriptions.get(k, {}) for k in channel.fields}}
@@ -158,7 +253,7 @@ class ArmChannel:
         self.duplex = self.sock.selected_alpn_protocol() in ('sm-pair/5','sm-pair/6')
         self.last_rates = self.last_source = None
 
-    def send(self, command, *, manual_rates=None, source_id=None, parameter=None, request_id=None, speed_percent=None, xyz=None, angular=None, catalog_edit=None, drone_xyz=None, gripper_align=None):
+    def send(self, command, *, manual_rates=None, source_id=None, parameter=None, request_id=None, speed_percent=None, xyz=None, angular=None, catalog_edit=None, drone_xyz=None, gripper_align=None, timestamp_us=None):
         if getattr(self, 'catalog_only', False):
             raise ValueError('只读目录连接不能发布指令')
         names = ARM_ACTION_NAMES
@@ -189,7 +284,7 @@ class ArmChannel:
             if key not in names:
                 raise ValueError(f'unsupported arm action: {command!r}')
             probs = [1.0 if name == key else 0.0 for name in names]
-        msg = wire.Envelope(timestamp=time.time_ns() // 1000, send_from=node.NODE_DECODER, send_to=[node.NODE_ROBOTARM], type=6)
+        msg = wire.Envelope(timestamp=time.time_ns() // 1000 if timestamp_us is None else timestamp_us, send_from=node.NODE_DECODER, send_to=[node.NODE_ROBOTARM], type=6)
         msg.decoder.type = wire.DEC_CONTROL_CLASSIFICATION
         self.seq += 1
         sample = msg.decoder.classification
